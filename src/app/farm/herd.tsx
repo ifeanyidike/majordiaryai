@@ -6,6 +6,7 @@ import Animated from 'react-native-reanimated';
 import {
   EmptyState, ErrorBanner, FilterChips, Header, ListRow, Screen, SearchBar, StatusPill,
   SkeletonList, STATUS_LABELS, Text,
+  useOfflineBarSpace,
 } from '@/components';
 import { Cow, CowStatus } from '@/data/types';
 import { colors, spacing, useMotion } from '@/theme';
@@ -49,6 +50,8 @@ function inDimBand(cow: Cow, band: DimBand): boolean {
 }
 
 export default function HerdScreen() {
+  // The last row stays clear of the offline bar.
+  const barSpace = useOfflineBarSpace();
   const motion = useMotion();
   const { id } = useLocalSearchParams<{ id: string }>();
   const router = useRouter();
@@ -118,7 +121,7 @@ export default function HerdScreen() {
         keyExtractor={(cow) => cow.id}
         // A chip tap with the keyboard up should filter, not just close it.
         keyboardShouldPersistTaps="handled"
-        contentContainerStyle={{ paddingHorizontal: spacing.xl, paddingBottom: spacing.huge }}
+        contentContainerStyle={{ paddingHorizontal: spacing.xl, paddingBottom: Math.max(spacing.huge, barSpace) }}
         refreshControl={
           <RefreshControl
             refreshing={cowsLoading && herd.length > 0}

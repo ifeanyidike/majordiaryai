@@ -28,6 +28,8 @@ export const NOTIFICATION_TYPES = [
   'self_inject',
   // For the technician only, and always shown: it asks a question.
   'birth_check',
+  // A technician gaining or losing a farm (Dec 1), always shown.
+  'route_change',
 ] as const;
 export type NotificationType = (typeof NOTIFICATION_TYPES)[number];
 

@@ -142,7 +142,10 @@ export default function CowProfileScreen() {
             <Ionicons name="cloud-offline" size={18} color={colors.textSecondary} />
             <Text variant="caption" color={colors.text} style={styles.healthText}>
               {pendingFor(outbox, cow.id).map((i) => i.label.split(' — ')[0]).join(', ')}
-              {' '}saved on this phone, waiting to sync. What you see here is from before it.
+              {/* Her details already show an edit or a new cow; her status
+                  changes only when the server has it (a record, Do Not Breed,
+                  or a new calf's date of birth). */}
+              {' '}saved on this phone, waiting to sync. Her status may change when it syncs.
             </Text>
           </View>
         ) : null}

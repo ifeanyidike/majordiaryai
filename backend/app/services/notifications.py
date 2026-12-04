@@ -49,10 +49,11 @@ EMAIL_SUBJECTS = {
 }
 
 # Who sees which notice. Josh's change requests (Nov 20): a technician keeps
-# only route changes (Office Alerts, not notices) and loses every farm notice;
-# the one notice a technician does get is the Day 293 birth check, which is for
-# the technician alone (the farm is not asked, nor emailed).
-TECHNICIAN_TYPES = frozenset({"birth_check"})
+# only route changes and loses every farm notice; the one farm notice a
+# technician does get is the Day 293 birth check, which is for the technician
+# alone (the farm is not asked, nor emailed). Since Dec 1 a route change is a
+# notice too, addressed to the technician it concerns (user_id).
+TECHNICIAN_TYPES = frozenset({"birth_check", "route_change"})
 
 
 def visible_types_filter(role: str, type_column):
@@ -187,21 +188,25 @@ def _drop_pending_emails(session: Session) -> None:
 
 def create_notification(
     db: AsyncSession,
-    farm_id: uuid.UUID,
+    farm_id: Optional[uuid.UUID],
     cow_id: Optional[uuid.UUID],
     type: str,
     message: str,
     email: bool = True,
+    user_id: Optional[uuid.UUID] = None,
 ) -> Notification:
     """Add an in-app notification and queue the farm email for after commit.
-    email=False for a notice that is not for the farm (the birth check)."""
+    email=False for a notice that is not for the farm (the birth check).
+    user_id: a notice for that one person only (a route change), never
+    emailed to the farm."""
     # id is assigned client-side so the queued email can reference the row
     # without needing a flush before commit.
     notification = Notification(
-        id=uuid.uuid4(), farm_id=farm_id, cow_id=cow_id, type=type, message=message
+        id=uuid.uuid4(), farm_id=farm_id, cow_id=cow_id, type=type, message=message,
+        user_id=user_id,
     )
     db.add(notification)
-    if email:
+    if email and user_id is None and farm_id is not None:
         db.sync_session.info.setdefault(_PENDING_EMAILS_KEY, []).append(
             (notification.id, farm_id, type, message)
         )

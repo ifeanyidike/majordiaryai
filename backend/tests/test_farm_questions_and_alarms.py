@@ -442,11 +442,5 @@ async def test_a_new_pregnancy_gets_its_own_birth_check(db, farm):
     assert len(await _notices(db, cow, "birth_check")) == 2
 
 
-async def test_only_an_alarm_or_note_is_acknowledged(db, api, farm, tech):
-    async with api("admin") as client:
-        sent = (await client.post("/messages/", json={
-            "channel": "office_alert", "body": "Start at Cedar Lane.",
-            "recipient_id": str(tech.id)})).json()
-    async with api("technician", user_id=tech.id) as client:
-        r = await client.post(f"/messages/{sent['id']}/acknowledge")
-    assert r.status_code == 422
+# An Office Alert is acknowledged too since Dec 1: see
+# test_route_notices_and_acknowledge.py.

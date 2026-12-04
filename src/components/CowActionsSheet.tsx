@@ -17,7 +17,7 @@ import { SharedTagQuestion } from './SharedTagQuestion';
 import { YesNoField } from './YesNoField';
 import { HEAT_WINDOW, MIN_DAYS_POST_CALVING_TO_BREED } from '@/data/reports';
 import { api, ApiError, isApiConfigured, errorMessage } from '@/lib/api';
-import { saveOutcome } from '@/lib/outbox';
+import { SAVED_FOR_LATER, saveOutcome, useOutbox } from '@/lib/outbox';
 import {
   daysBetween, daysSince, isValidPastOrTodayDate, isValidStartDate, START_DATE_LOOKAHEAD_DAYS,
   todayISO,
@@ -80,6 +80,7 @@ type ActionKey =
   | 'calving'
   | 'vaccinate'
   | 'cull'
+  | 'dry_off'
   | 'mark_sold'
   | 'mark_dead';
 
@@ -101,6 +102,7 @@ const ACTION_DEFS: Record<ActionKey, ActionDef> = {
   calving:          { key: 'calving',          label: 'Record Calving',  icon: 'heart' },
   vaccinate:        { key: 'vaccinate',        label: 'Vaccinate',       icon: 'shield-checkmark' },
   cull:             { key: 'cull',             label: 'Mark Cull',       icon: 'trash', danger: true },
+  dry_off:          { key: 'dry_off',          label: 'Dry Off',         icon: 'moon' },
   mark_sold:        { key: 'mark_sold',        label: 'Mark Sold',       icon: 'cash', danger: true },
   mark_dead:        { key: 'mark_dead',        label: 'Mark Dead',       icon: 'close-circle', danger: true },
 };
@@ -127,16 +129,35 @@ const ROLE_RESTRICTED: Record<ActionKey, UserRole[]> = {
   calving: WORK_ROLES,
   vaccinate: WORK_ROLES,
   cull: WORK_ROLES,
+  // The farm's own dry-off date (Josh's change requests, Dec 1): the farm
+  // may record it too, the one thing a farm user records here.
+  dry_off: ['admin', 'technician', 'farm'],
   mark_sold: WORK_ROLES,
   mark_dead: WORK_ROLES,
 };
 
-function getActions(cow: RecordTarget, role: UserRole): ActionKey[] {
+interface ActionContext {
+  /** Her farm records its own dry-off dates (Farm.autoDryOff off). */
+  ownDryOff: boolean;
+  /** A heat recorded for her with no signal, not sent yet. */
+  heatWaiting: boolean;
+}
+
+function getActions(cow: RecordTarget, role: UserRole, ctx: ActionContext): ActionKey[] {
   const keys: ActionKey[] = [];
   const days = daysPostInsemination(cow);
   const dim = cow.lastCalvingDate ? daysSince(cow.lastCalvingDate) : null;
+  // A heat recorded with no signal has not reached the server, so she still
+  // looks as she was. Seen in heat she is to be bred that same day, so she is
+  // offered what an Open cow is (Record AI first): the AI is sent after the
+  // heat, in order, and the server opens her before it records the AI. Not
+  // when the server would not breed her (Do Not Breed, under 60 days in milk).
+  const bredAfterHeat = ctx.heatWaiting
+    && ['inseminated', 'pregnant', 'dry'].includes(cow.status)
+    && !cow.doNotBreed && !(dim !== null && dim < 60);
+  const status = bredAfterHeat ? 'open' : cow.status;
 
-  switch (cow.status) {
+  switch (status) {
     case 'heifer':
     case 'open':
       keys.push('enroll', 'inseminate', 'seen_heat');
@@ -172,6 +193,10 @@ function getActions(cow: RecordTarget, role: UserRole): ActionKey[] {
       // Josh, Oct 2: a cow in heat is bred "no matter conditions" -- a heat
       // means the pregnancy failed, and the server opens her again.
       keys.push('calving', 'seen_heat');
+      // A farm that records its own dry-off (Josh, Dec 1). Never a heifer:
+      // one that has not calved has never been milked.
+      if (status === 'pregnant' && ctx.ownDryOff
+          && ((cow.lactationNumber ?? 0) > 0 || !!cow.lastCalvingDate)) keys.push('dry_off');
       break;
     case 'dnb':
       // Not to be bred, but a heat is still worth writing down.
@@ -308,6 +333,8 @@ export interface RecordTarget {
   healthStatus?: Cow['healthStatus'];
   /** On the Do Not Breed list: offered no route to a breeding (Josh, Oct 2/4). */
   doNotBreed?: boolean;
+  /** 0 for a heifer: she is never dried off. */
+  lactationNumber?: number;
 }
 
 interface FormProps {
@@ -334,7 +361,7 @@ export function InseminationForm({
   // is exactly when she is closest to insemination.
   const canBleed = cow.status === 'needling' && !seenInHeat;
   const toast = useToast();
-  const { bulls, fetchBulls, saveBull, cows } = useAppStore();
+  const { bulls, fetchBulls, cows } = useAppStore();
   // The row carries its own farm; fall back to the store only for callers
   // that pass a full Cow (the profile screen) rather than a work-list row.
   const farmId = cow.farmId ?? cows.find((c) => c.id === cow.id)?.farmId;
@@ -354,6 +381,9 @@ export function InseminationForm({
   // a straw that isn't listed yet is added to the list right here, so it
   // never blocks the visit.
   const [bullId, setBullId] = useState<string | undefined>();
+  // Added here with no signal: it joins the farm's list once there is signal,
+  // and this breeding names it.
+  const [pendingBull, setPendingBull] = useState<string | null>(null);
   const [newBull, setNewBull] = useState('');
   const [addingBull, setAddingBull] = useState(false);
   const [doseId, setDoseId] = useState('');
@@ -367,7 +397,8 @@ export function InseminationForm({
     ? false
     : bleeding && canBleed
       ? true
-      : isValidPastOrTodayDate(date) && isValidTime(time) && !!bullId && semenType !== null;
+      : isValidPastOrTodayDate(date) && isValidTime(time) && (!!bullId || !!pendingBull)
+        && semenType !== null;
 
   const addBull = async () => {
     const name = newBull.trim();
@@ -375,12 +406,26 @@ export function InseminationForm({
     if (!guardApi(toast.error)) return;
     setAddingBull(true);
     try {
-      await saveBull(farmId, { name, semenType: semenType ?? undefined });
-      const added = (useAppStore.getState().bulls[farmId] ?? [])
-        .find((b) => b.name.toLowerCase() === name.toLowerCase());
-      if (added) {
-        setBullId(added.id);
-        setBull(added.name);
+      // No signal must not block the visit either (Josh's change requests,
+      // Dec 1): the bull waits to be added, and the breeding records its name.
+      const sent = await saveOutcome({
+        path: `/bulls/farm/${farmId}`,
+        body: { name, code: null, semen_type: semenType ?? null, notes: null },
+        label: `New bull — ${name}`,
+      });
+      if (sent.queued) {
+        setBullId(undefined);
+        setPendingBull(name);
+        setBull(name);
+      } else {
+        await fetchBulls(farmId);
+        const added = (useAppStore.getState().bulls[farmId] ?? [])
+          .find((b) => b.name.toLowerCase() === name.toLowerCase());
+        if (added) {
+          setBullId(added.id);
+          setPendingBull(null);
+          setBull(added.name);
+        }
       }
       setNewBull('');
     } catch (e: any) {
@@ -465,12 +510,12 @@ export function InseminationForm({
         <>
           <DateTimeFields date={date} time={time} onDate={setDate} onTime={setTime} dateLabel="Insemination Date" />
           <FormLabel>Bull Name</FormLabel>
-          {farmBulls.length === 0 && (
+          {farmBulls.length === 0 && !pendingBull && (
             <Text variant="caption" color={colors.textSecondary} style={styles.fieldHint}>
               This farm has no bulls listed yet. Add the one you used below.
             </Text>
           )}
-          {farmBulls.length > 0 && (
+          {(farmBulls.length > 0 || pendingBull) && (
             <View style={styles.bullRow}>
               {farmBulls.map((b) => {
                 const on = bullId === b.id;
@@ -481,6 +526,7 @@ export function InseminationForm({
                       // Picking fills the name too, so what is stored matches
                       // what the technician saw.
                       setBullId(on ? undefined : b.id);
+                      setPendingBull(null);
                       setBull(on ? '' : b.name);
                       if (!on && b.semenType) setSemenType(b.semenType);
                     }}
@@ -494,6 +540,18 @@ export function InseminationForm({
                   </Pressable>
                 );
               })}
+              {pendingBull ? (
+                <Pressable
+                  onPress={() => { setPendingBull(null); setBull(''); }}
+                  style={[styles.bullChip, styles.bullChipOn]}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: true }}
+                >
+                  <Text variant="caption" color={colors.primary}>
+                    {pendingBull} · added when you have signal
+                  </Text>
+                </Pressable>
+              ) : null}
             </View>
           )}
           <View style={styles.addBullRow}>
@@ -737,6 +795,64 @@ export function HeatCheckForm({ cow, onCancel, onComplete }: FormProps) {
 }
 
 /**
+ * The farm's own dry-off (Josh's change requests, Dec 1): on a farm that does
+ * not dry off at day 223, the date she was dried off. She goes Dry on it; the
+ * farm moved her itself, so she is not asked about the dry pen.
+ */
+export function DryOffForm({ cow, onCancel, onComplete }: FormProps) {
+  const toast = useToast();
+  const [driedOn, setDriedOn] = useState(todayISO());
+  const [loading, setLoading] = useState(false);
+  const dateValid = isValidPastOrTodayDate(driedOn);
+  const tooEarly = dateValid && !!cow.lastInseminationDate && driedOn < cow.lastInseminationDate;
+
+  const submit = async () => {
+    if (!guardApi(toast.error)) return;
+    setLoading(true);
+    try {
+      const sent = await record(cow, 'Dry off', `/cows/${cow.id}/dry-off`, { dry_date: driedOn });
+      if (sent.queued) return queuedDone(onComplete);
+      toast.show(`${cow.label} is Dry from ${driedOn}`, 'moon', 'success');
+      onComplete();
+    } catch (e: any) {
+      toast.error(errorMessage(e, 'Could not record the dry-off'));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <>
+      <Text variant="caption" color={colors.textSecondary} style={{ marginBottom: spacing.md }}>
+        This farm records its own dry-off dates. She becomes Dry on the date below.
+      </Text>
+      <FormLabel>Dry-off date</FormLabel>
+      <FormInput
+        value={driedOn}
+        onChangeText={setDriedOn}
+        placeholder="YYYY-MM-DD"
+        keyboardType="numbers-and-punctuation"
+        error={driedOn.length > 0 && (!dateValid || tooEarly)}
+      />
+      {driedOn.length > 0 && (!dateValid || tooEarly) && (
+        <Text variant="caption" color={colors.danger} style={styles.fieldError}>
+          {tooEarly ? 'Before her last insemination' : 'Use YYYY-MM-DD, today or earlier'}
+        </Text>
+      )}
+      <TechnicianRow />
+      <FormActions
+        onCancel={onCancel}
+        submitLabel="Record Dry-off"
+        submitIcon="moon"
+        onSubmit={submit}
+        loading={loading}
+        disabled={!dateValid || tooEarly}
+      />
+    </>
+  );
+}
+
+/**
  * A heat seen outside a scheduled check — an open cow, one mid-protocol, a
  * fresh cow, a heifer, or an inseminated cow past her Heat Report days.
  * Josh, Oct 4: Today's Breed Report takes "any cow marked Heat Detected:
@@ -964,6 +1080,13 @@ export function PregnancyCheckForm({ cow, onCancel, onComplete }: FormProps) {
   const submit = async () => {
     if (!cow.lastInseminationId) {
       toast.error('No insemination on record for this cow');
+      return;
+    }
+    // The server's rule, checked here too: with no signal the save would
+    // otherwise wait on the phone and only be refused once it is sent.
+    const day = cow.lastInseminationDate ? daysBetween(cow.lastInseminationDate, checkDate) : null;
+    if (day !== null && day < 30) {
+      toast.error(`A pregnancy check is accepted from day 30 — on ${checkDate} she is on day ${day}.`);
       return;
     }
     if (!guardApi(toast.error)) return;
@@ -1740,8 +1863,7 @@ function record<T = unknown>(
 
 /** A save kept on the phone: say so, and close the form as if it had gone. */
 function queuedDone(done: () => void) {
-  useToast.getState().show(
-    'Saved on this phone — it will be sent when you have signal', 'cloud-offline', 'info');
+  useToast.getState().show(SAVED_FOR_LATER, 'cloud-offline', 'info');
   done();
 }
 
@@ -1762,7 +1884,13 @@ export function CowActionsSheet({ cow, onRefresh, openAction }: Props) {
   // Which actions a cow offers is a capability decision. Defaulting an
   // unresolved role to 'technician' offered a vet buttons the API answers
   // with a 403 — the same regression this screen has had before.
-  const actions = role ? getActions(cow, role) : [];
+  const ownDryOff = useAppStore((s) => {
+    const farmId = cow.farmId ?? s.cows.find((c) => c.id === cow.id)?.farmId;
+    return s.farms.find((f) => f.id === farmId)?.autoDryOff === false;
+  });
+  const heatWaiting = useOutbox((s) => s.items.some(
+    (i) => i.cowId === cow.id && !i.failed && i.path === '/checks/heat'));
+  const actions = role ? getActions(cow, role, { ownDryOff, heatWaiting }) : [];
   const opened = useRef(false);
   useEffect(() => {
     if (opened.current || !openAction) return;
@@ -1785,6 +1913,7 @@ export function CowActionsSheet({ cow, onRefresh, openAction }: Props) {
     calving:         'Record Calving',
     vaccinate:       'Record Vaccination',
     cull:            'Mark as Cull',
+    dry_off:         'Record Dry-off',
     mark_sold:       'Mark as Sold',
     mark_dead:       'Mark as Dead',
   };
@@ -1814,6 +1943,7 @@ export function CowActionsSheet({ cow, onRefresh, openAction }: Props) {
       case 'enroll':          return <EnrollForm {...formProps} />;
       case 'program':         return <ProgramForm {...formProps} />;
       case 'cull':            return <CullConfirm {...formProps} />;
+      case 'dry_off':         return <DryOffForm {...formProps} />;
       case 'mark_sold':       return <FinalStatusConfirm {...formProps} kind="sold" />;
       case 'mark_dead':       return <FinalStatusConfirm {...formProps} kind="dead" />;
       default:                return null;

@@ -30,6 +30,7 @@ import {
 } from '@/store/useAppStore';
 import { useAuthStore } from '@/store/useAuthStore';
 import { errorMessage } from '@/lib/api';
+import { SAVED_FOR_LATER } from '@/lib/outbox';
 
 const ACTIVITY_ICONS: Record<string, keyof typeof Ionicons.glyphMap> = {
   medkit: 'medkit',
@@ -347,8 +348,9 @@ export default function FarmProfileScreen() {
         onSubmit={async (text) => {
           setNoteOpen(false);
           try {
-            await state.addFarmNote(farm.id, text);
-            toast.show('Note added to farm', 'document-text');
+            const { queued } = await state.addFarmNote(farm.id, text);
+            if (queued) toast.show(SAVED_FOR_LATER, 'cloud-offline', 'info');
+            else toast.show('Note added to farm', 'document-text');
           } catch (e: any) {
             toast.error(errorMessage(e, 'Could not save that note'));
           }

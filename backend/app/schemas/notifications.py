@@ -8,7 +8,10 @@ from datetime import datetime
 
 class NotificationOut(BaseModel):
     id: UUID
-    farm_id: UUID
+    # Empty only on a notice for one person that names several farms.
+    farm_id: Optional[UUID] = None
+    # Set on a notice for one person (a route change).
+    user_id: Optional[UUID] = None
     cow_id: Optional[UUID] = None
     type: str
     message: str

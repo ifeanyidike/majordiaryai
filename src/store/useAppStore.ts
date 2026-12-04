@@ -1,7 +1,10 @@
 import { create } from 'zustand';
-import { api, isApiConfigured, isDemoMode, errorMessage } from '@/lib/api';
+import { api, ApiError, isApiConfigured, isDemoMode, errorMessage } from '@/lib/api';
+import { canTry } from '@/lib/net';
+import { randomUUID } from 'expo-crypto';
 import { daysBetween, daysSince, todayISO } from '@/lib/dates';
 import type { OfflineCopy } from '@/lib/offlineCopy';
+import { saveOutcome, useOutbox } from '@/lib/outbox';
 import { HEAT_WINDOW } from '@/data/reports';
 import { notificationTypeEnabled, useSettingsStore } from '@/store/useSettingsStore';
 import {
@@ -31,6 +34,7 @@ interface ApiFarm {
   assigned_technician_email?: string | null;
   visit_weekdays?: number[]; visit_schedule_label?: string | null;
   self_inject_needling?: boolean; self_vaccinate?: boolean;
+  auto_dry_off?: boolean; auto_calving?: boolean;
   notes?: string | null;
 }
 
@@ -51,7 +55,7 @@ interface ApiCow {
 }
 
 interface ApiNotification {
-  id: string; farm_id: string; cow_id?: string | null;
+  id: string; farm_id?: string | null; user_id?: string | null; cow_id?: string | null;
   type: string; message: string; read: boolean; created_at: string;
   answer?: 'yes' | 'no' | null; asks?: boolean; can_answer?: boolean;
 }
@@ -162,6 +166,9 @@ export interface FarmInput {
   selfInjectNeedling?: boolean;
   /** …and the post-calving 2cc vaccine. */
   selfVaccinate?: boolean;
+  /** Asked when the farm is created (Josh, Dec 1). */
+  autoDryOff: boolean;
+  autoCalving: boolean;
   notes?: string;
 }
 
@@ -186,6 +193,8 @@ function mapFarm(f: ApiFarm): Farm {
     visitScheduleLabel: f.visit_schedule_label ?? undefined,
     selfInjectNeedling: f.self_inject_needling ?? false,
     selfVaccinate: f.self_vaccinate ?? false,
+    autoDryOff: f.auto_dry_off ?? true,
+    autoCalving: f.auto_calving ?? false,
     // The farm record carries no vet id and no activity feed. Both are
     // derived: the vet from its own farm coverage list (vetForFarm) and the
     // activities from the herd's real dates (farmUpcomingActivities). These
@@ -443,7 +452,8 @@ function mapMessage(m: ApiMessage): AppMessage {
 
 export interface AppNotification {
   id: string;
-  farmId: string;
+  /** Empty only on a notice for one person naming several farms. */
+  farmId?: string;
   cowId?: string;
   type: string;
   message: string;
@@ -459,7 +469,7 @@ export interface AppNotification {
 
 function mapNotification(n: ApiNotification): AppNotification {
   return {
-    id: n.id, farmId: n.farm_id, cowId: n.cow_id ?? undefined,
+    id: n.id, farmId: n.farm_id ?? undefined, cowId: n.cow_id ?? undefined,
     type: n.type, message: n.message, read: n.read, createdAt: n.created_at,
     answer: n.answer ?? undefined, asks: n.asks ?? false, canAnswer: n.can_answer ?? false,
   };
@@ -515,13 +525,19 @@ interface AppState {
   sendMessage: (input: {
     channel: MessageChannel; body: string;
     recipientId?: string; farmId?: string; cowId?: string; kind?: 'alarm' | 'note';
-  }) => Promise<void>;
+  }) => Promise<{ queued: boolean }>;
   markMessageRead: (id: string) => Promise<void>;
   /** "I've seen it and I'll handle it": the alarm leaves the list. */
-  acknowledgeMessage: (id: string) => Promise<void>;
+  /** Acknowledge an alarm, note or Office Alert: off this person's list
+   *  (Josh's change requests, Nov 20 and Dec 1). Waits for signal if none. */
+  acknowledgeMessage: (id: string) => Promise<{ queued: boolean }>;
+  /** Acknowledge a notification: off this person's list (Dec 1). Waits for
+   *  signal if none. */
+  acknowledgeNotification: (id: string) => Promise<{ queued: boolean }>;
   markNotificationRead: (id: string) => Promise<void>;
-  /** Answer a Yes / No notice (dry pen, birth check). */
-  answerNotification: (id: string, answer: 'yes' | 'no') => Promise<void>;
+  /** Answer a Yes / No notice (dry pen, birth check). Waits for signal if
+   *  none. */
+  answerNotification: (id: string, answer: 'yes' | 'no') => Promise<{ queued: boolean }>;
   /** One farm's KPI page, keyed by farm id. */
   farmKpis: Record<string, FarmKpis>;
   fetchFarmKpis: (farmId: string) => Promise<void>;
@@ -529,8 +545,9 @@ interface AppState {
   markAllNotificationsRead: () => Promise<void>;
   /** Create or update a farm (admin). Returns the saved farm's id. */
   saveFarm: (input: FarmInput, farmId?: string) => Promise<string>;
-  /** Create or update a cow (admin/technician). Returns the saved cow's id. */
-  saveCow: (input: CowInput, cowId?: string) => Promise<string>;
+  /** Create or update a cow (admin/technician). Returns the saved cow's id,
+   *  and whether an edit is waiting for signal (adding a cow needs it). */
+  saveCow: (input: CowInput, cowId?: string) => Promise<{ id: string; queued: boolean }>;
   /** Create or update a vet and sync its farm assignments (admin). */
   saveVet: (input: VetInput, vetId?: string) => Promise<string>;
   /** Bulls stocked per farm, keyed by farm id. */
@@ -566,7 +583,8 @@ interface AppState {
   saveTechnician: (input: TechnicianInput, userId?: string) => Promise<string>;
   /** Admin, Routes: move farms from one technician's route to another's. */
   reassignFarms: (fromId: string, toId: string, farmIds: string[]) => Promise<void>;
-  addFarmNote: (farmId: string, note: string) => Promise<void>;
+  /** Waits for signal if none. */
+  addFarmNote: (farmId: string, note: string) => Promise<{ queued: boolean }>;
   reset: () => void;
 }
 
@@ -912,10 +930,16 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ messagesLoading: true });
     try {
       const raw = await api.get<ApiMessage[]>(`/messages/?channel=${channel}`);
-      set((st) => ({
-        messages: { ...st.messages, [channel]: raw.map(mapMessage) },
-        messagesLoading: false,
-      }));
+      set((st) => {
+        // Written with no signal and not sent yet: the server does not have
+        // them, so they stay at the top until they go.
+        const waiting = new Set(useOutbox.getState().items.map((i) => i.key));
+        const unsent = st.messages[channel].filter((m) => waiting.has(m.id));
+        return {
+          messages: { ...st.messages, [channel]: [...unsent, ...raw.map(mapMessage)] },
+          messagesLoading: false,
+        };
+      });
     } catch {
       set({ messagesLoading: false });
     }
@@ -941,18 +965,37 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   sendMessage: async ({ channel, body, recipientId, farmId, cowId, kind }) => {
-    if (isDemoMode) return;
-    const sent = await api.post<ApiMessage>('/messages/', {
-      channel,
-      body,
-      recipient_id: recipientId,
-      farm_id: farmId,
-      cow_id: cowId,
-      kind: kind ?? 'alarm',
+    if (isDemoMode) return { queued: false };
+    // With no signal it waits like a record (Josh's change requests, Dec 1),
+    // and shows in the feed as waiting to send (under the waiting save's key).
+    const what = channel === 'office_alert' ? 'Office Alert' : kind === 'note' ? 'Note' : 'Alarm';
+    const sent = await saveOutcome<ApiMessage>({
+      path: '/messages/', label: `${what} — ${body.slice(0, 40)}`,
+      body: {
+        channel, body, recipient_id: recipientId, farm_id: farmId, cow_id: cowId,
+        kind: kind ?? 'alarm',
+      },
     });
+    let message: AppMessage;
+    if (sent.data) {
+      message = mapMessage(sent.data);
+    } else {
+      // Lazily: the auth store imports this one.
+      const me = require('@/store/useAuthStore').useAuthStore.getState().user;
+      // A farm writes about its own farm whether or not it says so (the server's rule).
+      const farm = get().farms.find((f) => f.id === (farmId ?? (me?.role === 'farm' ? me?.farm_id : undefined)));
+      message = {
+        id: sent.key ?? '', channel, senderId: me?.id ?? '', senderName: me?.name,
+        senderRole: me?.role, recipientId: recipientId ?? '', farmId: farm?.id,
+        farmName: farm?.name, cowId, body: body.trim(),
+        kind: channel === 'alarm' ? kind ?? 'alarm' : 'alarm',
+        createdAt: new Date().toISOString(),
+      };
+    }
     set((st) => ({
-      messages: { ...st.messages, [channel]: [mapMessage(sent), ...st.messages[channel]] },
+      messages: { ...st.messages, [channel]: [message, ...st.messages[channel]] },
     }));
+    return { queued: sent.queued };
   },
 
   markMessageRead: async (id) => {
@@ -988,21 +1031,63 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   acknowledgeMessage: async (id) => {
-    if (isDemoMode) return;
-    await api.post(`/messages/${id}/acknowledge`, {});
+    const channel: MessageChannel | undefined =
+      get().messages.alarm.some((m) => m.id === id) ? 'alarm'
+        : get().messages.office_alert.some((m) => m.id === id) ? 'office_alert' : undefined;
+    const message = channel ? get().messages[channel].find((m) => m.id === id) : undefined;
+    let queued = false;
+    if (!isDemoMode) {
+      queued = (await saveOutcome({
+        path: `/messages/${id}/acknowledge`, body: {},
+        label: `Acknowledge — ${(message?.body ?? 'message').slice(0, 40)}`,
+      })).queued;
+    }
+    if (!channel) return { queued };
     // It leaves the list and the badge (the server says the same on refetch).
+    // An alarm counted until acknowledged; an Office Alert until read.
+    const counted = channel === 'alarm' || !message?.readAt;
     set((st) => ({
-      messages: { ...st.messages, alarm: st.messages.alarm.filter((m) => m.id !== id) },
-      unreadMessages: { ...st.unreadMessages, alarm: Math.max(0, st.unreadMessages.alarm - 1) },
+      messages: { ...st.messages, [channel]: st.messages[channel].filter((m) => m.id !== id) },
+      unreadMessages: counted
+        ? { ...st.unreadMessages, [channel]: Math.max(0, st.unreadMessages[channel] - 1) }
+        : st.unreadMessages,
     }));
+    return { queued };
+  },
+
+  acknowledgeNotification: async (id) => {
+    const notice = get().notifications.find((n) => n.id === id);
+    let queued = false;
+    if (!isDemoMode) {
+      queued = (await saveOutcome({
+        path: `/notifications/${id}/acknowledge`, body: {},
+        label: `Acknowledge — ${(notice?.message ?? 'notification').slice(0, 40)}`,
+      })).queued;
+    }
+    set((st) => ({ notifications: st.notifications.filter((n) => n.id !== id) }));
+    return { queued };
   },
 
   answerNotification: async (id, answer) => {
-    if (!isApiConfigured) return;
-    const saved = await api.post<ApiNotification>(`/notifications/${id}/answer`, { answer });
+    if (!isApiConfigured) return { queued: false };
+    // A Yes / No in a barn with no signal waits like any record (Josh's change
+    // requests, Dec 1). Filed under her cow, so the calving recorded after a
+    // Yes is sent after it: once she has calved the question is closed.
+    const notice = get().notifications.find((n) => n.id === id);
+    const what = notice?.type === 'birth_check' ? 'Birth check answer'
+      : notice?.type === 'dry_pen' ? 'Dry pen answer' : 'Answer';
+    const cow = notice?.cowId ? get().cows.find((c) => c.id === notice.cowId) : undefined;
+    const sent = await saveOutcome<ApiNotification>({
+      path: `/notifications/${id}/answer`, body: { answer }, cowId: notice?.cowId,
+      label: `${what} — ${cow?.label ?? (notice?.message ?? '').slice(0, 40)}`,
+    });
     set((s) => ({
-      notifications: s.notifications.map((n) => (n.id === id ? mapNotification(saved) : n)),
+      notifications: s.notifications.map((n) => {
+        if (n.id !== id) return n;
+        return sent.data ? mapNotification(sent.data) : { ...n, answer, canAnswer: false, read: true };
+      }),
     }));
+    return { queued: sent.queued };
   },
 
   farmKpis: {},
@@ -1088,6 +1173,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       visit_weekdays: input.visitWeekdays,
       self_inject_needling: input.selfInjectNeedling ?? false,
       self_vaccinate: input.selfVaccinate ?? false,
+      auto_dry_off: input.autoDryOff,
+      auto_calving: input.autoCalving,
       notes: input.notes || null,
     };
     const saved = farmId
@@ -1116,21 +1203,88 @@ export const useAppStore = create<AppState>((set, get) => ({
       do_not_breed: input.doNotBreed ?? false,
       herd_id: input.herdId || null,
     };
-    const saved = cowId
+    let savedId: string;
+    if (cowId) {
       // A cow never changes farm or ear tag by edit — moving one is a transfer,
       // and the ear tag is her identity. PATCH deliberately omits both.
-      ? await api.patch<ApiCow>(`/cows/${cowId}`, common)
-      : await api.post<ApiCow>('/cows/', {
-          ...common, ear_tag: input.earTag, farm_id: input.farmId,
+      // An edit waits for signal like any record (Josh's change requests,
+      // Dec 1: "the app must allow edits with no signal"); her record on this
+      // phone shows it at once.
+      const current = get().cows.find((c) => c.id === cowId);
+      const sent = await saveOutcome<ApiCow>({
+        method: 'PATCH', path: `/cows/${cowId}`, body: common, cowId,
+        label: `Cow details — ${current?.label ?? input.name ?? input.earTag ?? ''}`,
+      });
+      if (sent.queued) {
+        set((s) => ({
+          cows: s.cows.map((c) => (c.id !== cowId ? c : {
+            ...c,
+            name: input.name || undefined,
+            // The server's label rule (Cow.label): both when she has both.
+            label: input.name && c.earTag ? `${input.name} (${c.earTag})` : input.name || c.earTag || c.label,
+            breed: input.breed || '',
+            dateOfBirth: input.dateOfBirth || '',
+            lactationNumber: input.lactationNumber,
+            notes: input.notes || undefined,
+            sire: input.sire || undefined,
+            maternalSire: input.maternalSire || undefined,
+            doNotBreed: input.doNotBreed ?? false,
+            herdId: c.herdId ?? (input.herdId || undefined),
+          })),
+        }));
+        return { id: cowId, queued: true };
+      }
+      savedId = cowId;
+    } else {
+      // Added with no signal too (Josh's change requests, Dec 1): the phone
+      // names her, so what is recorded on her before she is sent waits behind
+      // her. The server's two refusals are checked here first, on this phone's
+      // copy of the herd, since with no signal they would only come at sync.
+      if (!canTry()) {
+        const herd = get().cows.filter((c) => c.farmId === input.farmId);
+        const tag = input.earTag?.trim();
+        if (tag && !input.allowSharedTag && herd.some((c) => c.earTag === tag)) {
+          throw new ApiError(`Ear tag '${tag}' already exists on this farm`, 409);
+        }
+        if (input.herdId && herd.some((c) => c.herdId === input.herdId)) {
+          throw new ApiError(`ID '${input.herdId}' is already on this farm`, 409);
+        }
+      }
+      const newId = randomUUID();
+      // The server's label rule (Cow.label): both when she has both.
+      const label = input.name && input.earTag
+        ? `${input.name} (${input.earTag})` : input.name || input.earTag || '';
+      const sent = await saveOutcome<ApiCow>({
+        path: '/cows/', cowId: newId, label: `New cow — ${label}`,
+        body: {
+          ...common, id: newId, ear_tag: input.earTag, farm_id: input.farmId,
           sex: input.sex ?? 'female',
           allow_shared_tag: input.allowSharedTag ?? false,
+        },
+      });
+      if (sent.queued) {
+        // As the server makes her: a calf until her date of birth moves her on.
+        const local = mapCow({
+          id: newId, label, ear_tag: input.earTag ?? null, name: input.name ?? null,
+          herd_id: input.herdId ?? null, farm_id: input.farmId,
+          farm_name: get().farms.find((f) => f.id === input.farmId)?.name,
+          status: 'calf', breed: input.breed || undefined,
+          date_of_birth: input.dateOfBirth || undefined,
+          lactation_number: input.lactationNumber, notes: input.notes || null,
+          sire: input.sire || null, maternal_sire: input.maternalSire || null,
+          do_not_breed: input.doNotBreed ?? false, health_status: 'healthy',
         });
+        set((s) => ({ cows: [...s.cows, local] }));
+        return { id: newId, queued: true };
+      }
+      savedId = newId;
+    }
     await get().fetchCows();
     // What is on her record decides which reports she is on. Only the cows
     // were refetched, so a heifer marked Do Not Breed stayed on the Insemination
     // Program until a pull-to-refresh (Josh's test results, Nov 5, row 64).
     get().fetchWorklist();
-    return saved.id;
+    return { id: savedId, queued: false };
   },
 
   saveVet: async (input, vetId) => {
@@ -1349,10 +1503,26 @@ export const useAppStore = create<AppState>((set, get) => ({
       set((s) => ({
         farms: s.farms.map((f) => (f.id === farmId ? { ...f, notes: [merged] } : f)),
       }));
-      return;
+      return { queued: false };
     }
-    await api.post(`/farms/${farmId}/notes`, { note });
+    // With no signal it waits like a record (Josh's change requests, Dec 1).
+    const farm = get().farms.find((f) => f.id === farmId);
+    const sent = await saveOutcome({
+      path: `/farms/${farmId}/notes`, body: { note },
+      label: `Farm note — ${farm?.name ?? note.slice(0, 40)}`,
+    });
+    if (sent.queued) {
+      // As the server writes it: dated, after the notes before it.
+      const entry = `[${todayISO()}] ${note.trim()}`;
+      const existing = farm?.notes?.[0];
+      set((s) => ({
+        farms: s.farms.map((f) => (f.id === farmId
+          ? { ...f, notes: [existing ? `${existing}\n${entry}` : entry] } : f)),
+      }));
+      return { queued: true };
+    }
     await get().fetchFarms();
+    return { queued: false };
   },
 
   reset: () => set({ ...initialData, demoMode: isDemoMode }),

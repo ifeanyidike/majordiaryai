@@ -339,6 +339,8 @@ CREATE TABLE public.farms (
     visit_weekdays smallint[] DEFAULT '{0,1,2,3,4,5}'::smallint[] NOT NULL,
     self_inject_needling boolean DEFAULT false NOT NULL,
     self_vaccinate boolean DEFAULT false NOT NULL,
+    auto_dry_off boolean DEFAULT true NOT NULL,
+    auto_calving boolean DEFAULT false NOT NULL,
     CONSTRAINT ck_farms_herd_size_non_negative CHECK ((herd_size >= 0)),
     CONSTRAINT ck_farms_visit_weekdays_valid CHECK ((((cardinality(visit_weekdays) >= 1) AND (cardinality(visit_weekdays) <= 7)) AND (visit_weekdays <@ '{0,1,2,3,4,5,6}'::smallint[])))
 );
@@ -462,7 +464,8 @@ CREATE TABLE public.needling_records (
 CREATE TABLE public.notification_reads (
     notification_id uuid NOT NULL,
     user_id uuid NOT NULL,
-    read_at timestamp with time zone DEFAULT now() NOT NULL
+    read_at timestamp with time zone DEFAULT now() NOT NULL,
+    acknowledged_at timestamp with time zone
 );
 
 
@@ -472,7 +475,7 @@ CREATE TABLE public.notification_reads (
 
 CREATE TABLE public.notifications (
     id uuid DEFAULT public.uuid_generate_v4() NOT NULL,
-    farm_id uuid NOT NULL,
+    farm_id uuid,
     cow_id uuid,
     type text NOT NULL,
     message text NOT NULL,
@@ -483,7 +486,8 @@ CREATE TABLE public.notifications (
     email_error character varying,
     answer character varying,
     answered_at timestamp with time zone,
-    answered_by_id uuid
+    answered_by_id uuid,
+    user_id uuid
 );
 
 
@@ -1015,6 +1019,13 @@ CREATE INDEX ix_notifications_email_status ON public.notifications USING btree (
 
 
 --
+-- Name: ix_notifications_user_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_notifications_user_id ON public.notifications USING btree (user_id);
+
+
+--
 -- Name: ix_push_tokens_user_id; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -1282,6 +1293,14 @@ ALTER TABLE ONLY public.notifications
 
 ALTER TABLE ONLY public.notifications
     ADD CONSTRAINT notifications_farm_id_fkey FOREIGN KEY (farm_id) REFERENCES public.farms(id) ON DELETE CASCADE;
+
+
+--
+-- Name: notifications notifications_user_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.notifications
+    ADD CONSTRAINT notifications_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE;
 
 
 --

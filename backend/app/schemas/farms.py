@@ -36,6 +36,10 @@ class FarmCreate(BaseModel):
     self_inject_needling: bool = False
     # …and the post-calving 2cc vaccine.
     self_vaccinate: bool = False
+    # Asked when the farm is created (Josh's change requests, Dec 1). The
+    # defaults are what the app did before the question existed.
+    auto_dry_off: bool = True
+    auto_calving: bool = False
     notes: Optional[str] = None
 
     _check_weekdays = field_validator("visit_weekdays")(_clean_weekdays)
@@ -55,6 +59,8 @@ class FarmUpdate(BaseModel):
     visit_weekdays: Optional[List[int]] = None
     self_inject_needling: Optional[bool] = None
     self_vaccinate: Optional[bool] = None
+    auto_dry_off: Optional[bool] = None
+    auto_calving: Optional[bool] = None
     notes: Optional[str] = None
 
     _check_weekdays = field_validator("visit_weekdays")(_clean_weekdays)
@@ -90,6 +96,8 @@ class FarmOut(BaseModel):
     visit_schedule_label: Optional[str] = None
     self_inject_needling: bool = False
     self_vaccinate: bool = False
+    auto_dry_off: bool = True
+    auto_calving: bool = False
     notes: Optional[str] = None
     created_at: datetime
     # computed counts (populated via JOIN)

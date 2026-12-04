@@ -11,8 +11,10 @@ Rules (from planning docs):
   pregnancy check -ve     → status = open (protocol selection via Open report)
   bleeding pre-AI         → enrollment cancelled, cow open, auto-enrolled in Ovsynch
   calving recorded        → status = fresh, lactation_number++, clear reproductive fields
-                            (only ever recorded by a person; nothing makes her Fresh on a date)
-  dry date reached        → status = dry (day 223 post-insemination; farmer notified to change pen)
+                            (recorded by a person, unless her farm calves automatically
+                            at day 283: then the sweep assumes it on her due date)
+  dry date reached        → status = dry (day 223 post-insemination; farmer asked about the
+                            dry pen), unless her farm records its own dry-off dates
   fresh day 70            → status = open (entry date pushed to next Mon/Tue/Sat)
   calf day 60             → status = heifer
   heifer day ~395 (13 mo) → status = open (appears on breeding list)
@@ -210,9 +212,33 @@ def has_calved(cow: Cow) -> bool:
     return (cow.lactation_number or 0) > 0 or cow.last_calving_date is not None
 
 
-def dry_date_for(cow: Cow, insemination_date: date) -> Optional[date]:
-    """Her day-223 dry-off, or None for a heifer (see has_calved)."""
-    return compute_dry_date(insemination_date) if has_calved(cow) else None
+def dry_date_for(cow: Cow, insemination_date: date, auto_dry_off: bool = True) -> Optional[date]:
+    """Her day-223 dry-off, or None for a heifer (see has_calved) or on a farm
+    that records its own dry-off dates (Farm.auto_dry_off, Josh, Dec 1)."""
+    return compute_dry_date(insemination_date) if has_calved(cow) and auto_dry_off else None
+
+
+async def farm_dries_off_automatically(db: AsyncSession, farm_id: uuid.UUID) -> bool:
+    farm = await db.get(Farm, farm_id)
+    return farm is None or farm.auto_dry_off
+
+
+async def apply_dry_off_choice(db: AsyncSession, farm: Farm) -> None:
+    """The farm's answer to "dry off automatically at day 223?" changed on
+    Edit Farm: her day-223 date follows it, for every cow already pregnant
+    (given from her insemination, or taken away). A Dry cow keeps the day she
+    was dried."""
+    cows = (await db.execute(
+        select(Cow)
+        .where(Cow.farm_id == farm.id, Cow.status == CowStatus.pregnant)
+        .order_by(Cow.id)  # the sweep's lock order
+        .with_for_update()
+    )).scalars().all()
+    for cow in cows:
+        if not farm.auto_dry_off:
+            cow.dry_date = None
+        elif cow.last_insemination_date:
+            cow.dry_date = dry_date_for(cow, cow.last_insemination_date)
 
 
 def adjust_to_breeding_day(d: date) -> date:
@@ -491,7 +517,8 @@ async def on_pregnancy_confirmed(cow: Cow, insemination_date: date, db: AsyncSes
     """Called when vet confirms pregnancy."""
     cow.status = CowStatus.pregnant
     cow.due_date = compute_due_date(insemination_date)
-    cow.dry_date = dry_date_for(cow, insemination_date)
+    cow.dry_date = dry_date_for(
+        cow, insemination_date, await farm_dries_off_automatically(db, cow.farm_id))
 
 
 async def on_pregnancy_negative(cow: Cow, db: AsyncSession) -> None:
@@ -590,8 +617,9 @@ async def on_calving(cow: Cow, calving_date: date, db: AsyncSession) -> None:
     # protocol-completion stats with rounds that never finished.
     await cancel_active_enrollments(cow, db, EnrollmentStatus.cancelled)
     cow.status = CowStatus.fresh
-    # Counted here and only here. The old day-283 rule deliberately did not, so
-    # a cow it made Fresh is counted exactly once when her calving is recorded.
+    # Counted here and only here. The day-283 rule (_calve_on_due_date)
+    # deliberately does not, so a cow it made Fresh is counted exactly once,
+    # when her calving is recorded.
     cow.lactation_number = (cow.lactation_number or 0) + 1
     cow.last_calving_date = calving_date
     cow.current_program = None
@@ -627,6 +655,31 @@ async def run_transitions_for_user(db: AsyncSession, current_user: dict) -> int:
     return await run_lifecycle_transitions(db, farm_ids=farm_ids)
 
 
+def _calve_on_due_date(cow: Cow, db: AsyncSession) -> None:
+    """A farm that calves automatically at day 283 (Josh's change requests,
+    Dec 1: "do you want to automatically calve at 283"): on her due date she
+    becomes Fresh.
+
+    Nobody has told us she calved, so the calving is ASSUMED, as the old
+    day-283 rule did: her calving date is set to the due date (without one
+    the day-70 move to Open and the vaccine report could never find her), her
+    lactation is not counted, and "Record Calving" stays on offer
+    (calving_assumed) so the real calving and the calf can still be recorded,
+    which corrects both.
+    """
+    assumed_calving = cow.due_date
+    cow.status = CowStatus.fresh
+    cow.current_program = None
+    _clear_reproductive_fields(cow)
+    cow.last_calving_date = assumed_calving
+    cow.calving_assumed = True
+    create_notification(
+        db, cow.farm_id, cow.id, "calving",
+        f"{cow.label} has reached her due date ({assumed_calving.isoformat()}) and is "
+        "now Fresh — record the calving so her lactation, dates and calf are right.",
+    )
+
+
 async def run_lifecycle_transitions(
     db: AsyncSession,
     farm_ids: Optional[Iterable[uuid.UUID]] = None,
@@ -635,13 +688,19 @@ async def run_lifecycle_transitions(
     """Apply all timed status transitions. Invoked by report endpoints and
     POST /admin/run-transitions; commits once if anything changed.
 
-      pregnant + dry_date reached      → dry (+ "stop milking" notification)
+      pregnant + dry_date reached      → dry (+ "Moved to dry pen?"), on a farm
+                                         that dries off automatically
+      dry/pregnant + due date reached  → fresh, on a farm that calves
+                                         automatically at day 283
       fresh + day 70 (next Mon/Tue/Sat)→ open (+ notification)
       calf + day 60                    → heifer
       heifer + day 395 (~13 months)    → open (breeding-eligible, + notification)
 
-    A marked cow goes to DNB wherever these say open (open_or_dnb). Nothing
-    here makes a Dry cow Fresh: that is a calving, and a person records it.
+    A marked cow goes to DNB wherever these say open (open_or_dnb). Each farm
+    chose when it was created (Josh's change requests, Dec 1) whether the app
+    dries its cows off at day 223 and makes them Fresh at day 283, or the farm
+    records those dates itself. On a farm that records its own calvings
+    nothing here makes a Dry cow Fresh: a person records it.
 
     farm_ids: restrict the sweep to these farms (None = all farms).
     """
@@ -651,7 +710,7 @@ async def run_lifecycle_transitions(
     stmt = (
         select(Cow)
         .where(Cow.status.in_([
-            CowStatus.pregnant, CowStatus.fresh, CowStatus.calf, CowStatus.heifer,
+            CowStatus.pregnant, CowStatus.dry, CowStatus.fresh, CowStatus.calf, CowStatus.heifer,
         ]))
         # Deterministic lock order — two concurrent sweeps over overlapping
         # farm scopes must acquire row locks in the same sequence or they
@@ -667,13 +726,29 @@ async def run_lifecycle_transitions(
 
     result = await db.execute(stmt)
     cows = result.scalars().all()
+    choices = {
+        fid: (dry_off, calving) for fid, dry_off, calving in (await db.execute(
+            select(Farm.id, Farm.auto_dry_off, Farm.auto_calving)
+            .where(Farm.id.in_({c.farm_id for c in cows}))
+        )).all()
+    }
 
     changed = 0
     for cow in cows:  # evaluate every cow — no short-circuiting
+        auto_dry_off, auto_calving = choices.get(cow.farm_id, (True, False))
+
+        if auto_calving and cow.status in (CowStatus.pregnant, CowStatus.dry) \
+                and cow.due_date and cow.due_date <= today:
+            _calve_on_due_date(cow, db)
+            changed += 1
+            continue
+        if cow.status == CowStatus.dry:
+            continue  # nothing else here applies to a dry cow
+
         # has_calved: a heifer has no dry date, but one written before that
         # rule (or by an import) must still not be told to stop milking.
-        if cow.status == CowStatus.pregnant and cow.dry_date and cow.dry_date <= today \
-                and has_calved(cow):
+        if auto_dry_off and cow.status == CowStatus.pregnant and cow.dry_date \
+                and cow.dry_date <= today and has_calved(cow):
             cow.status = CowStatus.dry
             # Josh's change requests (Nov 20): the farm is asked, Yes / No.
             questions.ask_dry_pen(db, cow)
@@ -682,9 +757,9 @@ async def run_lifecycle_transitions(
 
         if cow.status == CowStatus.fresh and cow.last_calving_date:
             if cow.calving_assumed:
-                # Made Fresh on her due date by the old day-283 rule (test
-                # results, Nov 5, ended it), so her calving date is a guess,
-                # not a record. Moving her to Open would take "Record Calving"
+                # Made Fresh on her due date by a farm that calves
+                # automatically at day 283 (or by the rule every farm had
+                # until Nov 5), so her calving date is a guess, not a record. Moving her to Open would take "Record Calving"
                 # away for good, and recording it once she is bred again would
                 # be worse: a calving resets her pregnancy. The voluntary
                 # waiting period is measured from the REAL calving anyway, so

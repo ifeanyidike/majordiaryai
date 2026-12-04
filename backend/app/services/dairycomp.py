@@ -36,7 +36,7 @@ from typing import Dict, Iterable, List, Optional, Tuple
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.models import Cow, CowStatus, Insemination
+from app.models.models import Cow, CowStatus, Farm, Insemination
 from app.services.status_engine import (
     CALF_TO_HEIFER_DAY, DRY_OFF_DAY, FRESH_TO_OPEN_DAY, GESTATION_DAYS,
     HEIFER_BREEDING_DAY, adjust_to_breeding_day, dry_date_for, open_or_dnb,
@@ -329,6 +329,10 @@ async def write_plan(db: AsyncSession, farm_id, plan: Plan,
     existing = set((await db.execute(
         select(Cow.herd_id).where(Cow.farm_id == farm_id, Cow.herd_id.isnot(None))
     )).scalars())
+    # A farm that records its own dry-off dates (Josh, Dec 1) gets no day-223
+    # date on a pregnant cow; one already Dry keeps the date she was dried.
+    farm = await db.get(Farm, farm_id)
+    own_dry_off = farm is not None and not farm.auto_dry_off
     added: List[CowPlan] = []
     already: List[str] = []
     for p in plan.cows:
@@ -336,6 +340,8 @@ async def write_plan(db: AsyncSession, farm_id, plan: Plan,
             already.append(p.herd_id)
             continue
         cow = Cow(id=uuid.uuid4(), farm_id=farm_id, **p.cow_fields())
+        if own_dry_off and cow.status == CowStatus.pregnant:
+            cow.dry_date = None
         db.add(cow)
         if p.insemination_date:
             # The record her heat check and pregnancy check are filed against.

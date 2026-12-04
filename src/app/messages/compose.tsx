@@ -6,6 +6,7 @@ import { colors, radius, spacing } from '@/theme';
 import { MessageChannel, useAppStore } from '@/store/useAppStore';
 import { useRole } from '@/store/useAuthStore';
 import { errorMessage } from '@/lib/api';
+import { SAVED_FOR_LATER } from '@/lib/outbox';
 
 /**
  * Write an Alarm (farm owner → their technician) or an Office Alert
@@ -66,12 +67,13 @@ export default function ComposeMessageScreen() {
     }
     setSending(true);
     try {
-      await sendMessage({
+      const { queued } = await sendMessage({
         // From the technician's profile the farm writes to them by name.
         channel, body: text, recipientId: isOffice ? recipientId : to || undefined,
         kind: isNote ? 'note' : 'alarm',
       });
-      toast.success(isOffice ? 'Office alert sent' : isNote ? 'Note sent' : 'Alarm raised');
+      if (queued) toast.show(SAVED_FOR_LATER, 'cloud-offline', 'info');
+      else toast.success(isOffice ? 'Office alert sent' : isNote ? 'Note sent' : 'Alarm raised');
       router.back();
     } catch (e: any) {
       toast.error(errorMessage(e, 'Could not send'));

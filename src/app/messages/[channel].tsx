@@ -5,11 +5,13 @@ import { FlatList, Modal, Pressable, RefreshControl, ScrollView, StyleSheet, Vie
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   Button, EmptyState, Header, ModalToastHost, Screen, SkeletonList, Text, useToast,
+  useOfflineBarSpace,
 } from '@/components';
 import { colors, radius, shadows, spacing, status } from '@/theme';
 import { AppMessage, MessageChannel, useAppStore } from '@/store/useAppStore';
 import { useAuthStore, useRole } from '@/store/useAuthStore';
 import { errorMessage } from '@/lib/api';
+import { SAVED_FOR_LATER, useOutbox } from '@/lib/outbox';
 
 /**
  * Alarms and Office Alerts share this screen, because they are the same
@@ -77,6 +79,8 @@ function isChannel(value: unknown): value is MessageChannel {
 }
 
 export default function MessageFeedScreen() {
+  // The last row stays clear of the offline bar.
+  const barSpace = useOfflineBarSpace();
   const router = useRouter();
   const { channel: raw } = useLocalSearchParams<{ channel?: string }>();
   const channel: MessageChannel = isChannel(raw) ? raw : 'alarm';
@@ -90,7 +94,7 @@ export default function MessageFeedScreen() {
   // Josh's change requests (Nov 20): an alarm opens in a larger view with
   // "Not yet" or "Acknowledge"; neither is chosen for them.
   const [viewing, setViewing] = useState<AppMessage | null>(null);
-  const [acking, setAcking] = useState(false);
+  const [acking, setAcking] = useState<string | null>(null);
   const myId = useAuthStore((s) => s.user?.id);
   const role = useRole();
   const wording = wordingFor(channel, role);
@@ -114,18 +118,29 @@ export default function MessageFeedScreen() {
     else if (m.farmId) router.push({ pathname: '/farm/[id]', params: { id: m.farmId } });
   };
 
+  // Josh's change requests (Nov 20, Dec 1): Acknowledge takes it off this
+  // person's list, on Alarms and Office Alerts alike.
   const acknowledge = async (m: AppMessage) => {
-    setAcking(true);
+    setAcking(m.id);
     try {
-      await acknowledgeMessage(m.id);
+      const { queued } = await acknowledgeMessage(m.id);
       setViewing(null);
-      toast.success(m.kind === 'note' ? 'Note acknowledged' : 'Alarm acknowledged');
+      if (queued) {
+        toast.show(SAVED_FOR_LATER, 'cloud-offline', 'info');
+      } else {
+        toast.success(m.kind === 'note' ? 'Note acknowledged'
+          : channel === 'alarm' ? 'Alarm acknowledged' : 'Office Alert acknowledged');
+      }
     } catch (e: any) {
       toast.error(errorMessage(e, 'Could not acknowledge it'));
     } finally {
-      setAcking(false);
+      setAcking(null);
     }
   };
+  const mine = (m: AppMessage) => m.recipientId === myId && !m.acknowledgedAt;
+  // Sent with no signal: the message is shown under its waiting save's key.
+  const outbox = useOutbox((s) => s.items);
+  const unsent = (m: AppMessage) => outbox.find((i) => i.key === m.id);
 
   const open = (m: AppMessage) => {
     // The feed carries your outbox as well as your inbox, and only the
@@ -170,7 +185,7 @@ export default function MessageFeedScreen() {
         // Clear of Android's navigation bar, which draws over the app.
         contentContainerStyle={[
           feed.length ? styles.list : styles.listEmpty,
-          { paddingBottom: spacing.huge + insets.bottom },
+          { paddingBottom: Math.max(spacing.huge + insets.bottom, barSpace) },
         ]}
         refreshControl={
           <RefreshControl refreshing={messagesLoading} onRefresh={() => fetchMessages(channel)} />
@@ -225,6 +240,19 @@ export default function MessageFeedScreen() {
                 ) : null}
               </View>
               ) : null}
+              {unsent(m) ? (
+                <View style={styles.cowLine}>
+                  <Ionicons name="cloud-offline" size={13} color={colors.textMuted} />
+                  <Text variant="caption" color={colors.textMuted} numberOfLines={2}>
+                    {unsent(m)?.failed ? `Not sent: ${unsent(m)?.failed}` : 'Waiting to send'}
+                  </Text>
+                </View>
+              ) : null}
+              {mine(m) ? (
+                <Button compact variant="secondary" label="Acknowledge" icon="checkmark"
+                        style={styles.rowAck} loading={acking === m.id}
+                        onPress={() => acknowledge(m)} />
+              ) : null}
             </View>
             {waiting(m) ? (
               <View style={[styles.dot, { backgroundColor: meta.color }]} />
@@ -261,9 +289,9 @@ export default function MessageFeedScreen() {
                   {/* Josh: "Neither is selected by default", so the two
                       carry the same weight; neither looks pre-chosen. */}
                   <Button variant="secondary" label="Not yet" icon="time-outline" style={styles.flex1}
-                          disabled={acking} onPress={() => setViewing(null)} />
+                          disabled={acking === viewing.id} onPress={() => setViewing(null)} />
                   <Button variant="secondary" label="Acknowledge" icon="checkmark" style={styles.flex1}
-                          loading={acking} onPress={() => acknowledge(viewing)} />
+                          loading={acking === viewing.id} onPress={() => acknowledge(viewing)} />
                 </View>
               ) : null}
             </View>
@@ -306,6 +334,7 @@ const styles = StyleSheet.create({
   },
   cowLine: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
   dot: { width: 8, height: 8, borderRadius: 4, marginTop: spacing.xs },
+  rowAck: { alignSelf: 'flex-start', marginTop: spacing.xs },
   modalRoot: { flex: 1, justifyContent: 'flex-end' },
   backdrop: { ...StyleSheet.absoluteFill, backgroundColor: 'rgba(0,0,0,0.4)' },
   sheet: {

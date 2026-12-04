@@ -13,8 +13,9 @@ from sqlalchemy import func, select
 
 from app.core.timeutils import local_today
 from app.models.models import (
-    Cow, CowStatus, HeatCheck, IdempotencyKey, Insemination, UserRole,
+    Cow, CowStatus, HeatCheck, IdempotencyKey, Insemination, Message, Notification, UserRole,
 )
+from app.services.status_engine import run_lifecycle_transitions
 
 TODAY = local_today()
 
@@ -195,3 +196,87 @@ async def test_two_copies_at_the_same_moment_make_one_record(engine, make_user, 
         assert n == 1
         await check.execute(IdempotencyKey.__table__.delete().where(IdempotencyKey.key == "same-moment"))
         await check.commit()
+
+
+# ── added with no signal (Josh's change requests, Dec 1: "anything") ──
+
+async def test_a_cow_added_with_no_signal_keeps_the_phones_id_and_is_added_once(
+        db, api, farm, make_user):
+    """The phone names a cow it adds with no signal, so the records made on
+    her before she is sent can be filed under her."""
+    tech = await make_user(UserRole.technician)
+    farm.assigned_technician_id = tech.id
+    await db.flush()
+    cow_id = uuid.uuid4()
+    body = {"id": str(cow_id), "farm_id": str(farm.id), "ear_tag": f"N-{uuid.uuid4().hex[:5]}",
+            "lactation_number": 2}
+    headers = {"Idempotency-Key": f"cow-{uuid.uuid4().hex}"}
+    async with api("technician", user_id=tech.id) as client:
+        first = await client.post("/cows/", json=body, headers=headers)
+        again = await client.post("/cows/", json=body, headers=headers)
+        edit = await client.patch(f"/cows/{cow_id}", json={"breed": "Jersey"})
+    assert first.status_code == 201, first.text
+    assert first.json()["id"] == str(cow_id)
+    assert again.status_code == 200 and again.json() == {"already_recorded": True}
+    assert edit.status_code == 200, edit.text  # a later save filed under her
+    assert await db.scalar(select(func.count()).select_from(Cow).where(Cow.id == cow_id)) == 1
+
+
+async def test_a_cow_added_without_an_id_still_gets_one(db, api, farm):
+    async with api("admin") as client:
+        r = await client.post("/cows/", json={"farm_id": str(farm.id), "ear_tag": "No-id"})
+    assert r.status_code == 201, r.text
+    assert uuid.UUID(r.json()["id"])
+
+
+async def test_a_farm_note_sent_twice_is_written_once(db, api, farm, make_user):
+    tech = await make_user(UserRole.technician)
+    farm.assigned_technician_id = tech.id
+    farm.notes = None
+    await db.flush()
+    headers = {"Idempotency-Key": f"note-{uuid.uuid4().hex}"}
+    async with api("technician", user_id=tech.id) as client:
+        first = await client.post(f"/farms/{farm.id}/notes", json={"note": "Gate code 4411"},
+                                  headers=headers)
+        again = await client.post(f"/farms/{farm.id}/notes", json={"note": "Gate code 4411"},
+                                  headers=headers)
+    assert first.status_code == 200, first.text
+    assert again.status_code == 200 and again.json() == {"already_recorded": True}
+    await db.refresh(farm)
+    assert farm.notes.count("Gate code 4411") == 1
+
+
+async def test_an_alarm_sent_twice_with_one_code_is_sent_once(db, api, farm, make_user, sent_pushes):
+    tech = await make_user(UserRole.technician)
+    farm.assigned_technician_id = tech.id
+    await db.flush()
+    body = {"channel": "alarm", "body": f"Cow 206 is down {uuid.uuid4().hex[:6]}"}
+    headers = {"Idempotency-Key": f"alarm-{uuid.uuid4().hex}"}
+    async with api("farm", farm_id=farm.id) as client:
+        first = await client.post("/messages/", json=body, headers=headers)
+        again = await client.post("/messages/", json=body, headers=headers)
+    assert first.status_code == 201, first.text
+    assert again.status_code == 200 and again.json() == {"already_recorded": True}
+    sent = await db.scalar(select(func.count()).select_from(Message).where(Message.body == body["body"]))
+    assert sent == 1
+    assert len(sent_pushes) == 1, "the technician's phone buzzes once"
+
+
+async def test_a_yes_sent_twice_with_one_code_is_answered_once(db, api, farm):
+    """A Yes resent after a lost answer is not refused as "already answered"
+    (which would leave it on the phone as a save that could not be made)."""
+    cow = Cow(id=uuid.uuid4(), farm_id=farm.id, ear_tag=f"Y-{uuid.uuid4().hex[:6]}",
+              status=CowStatus.pregnant, lactation_number=2, dry_date=TODAY)
+    db.add(cow)
+    await db.flush()
+    await run_lifecycle_transitions(db, farm_ids=[farm.id], today=TODAY)
+    notice = (await db.execute(select(Notification).where(
+        Notification.cow_id == cow.id, Notification.type == "dry_pen"))).scalar_one()
+    headers = {"Idempotency-Key": f"answer-{uuid.uuid4().hex}"}
+    async with api("farm", farm_id=farm.id) as client:
+        first = await client.post(f"/notifications/{notice.id}/answer", json={"answer": "yes"},
+                                  headers=headers)
+        again = await client.post(f"/notifications/{notice.id}/answer", json={"answer": "yes"},
+                                  headers=headers)
+    assert first.status_code == 200, first.text
+    assert again.status_code == 200 and again.json() == {"already_recorded": True}

@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from datetime import datetime, timezone
+from sqlalchemy import or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from app.core.database import get_db
 from app.core.auth import get_current_user, require_roles
@@ -10,11 +11,39 @@ from app.schemas.notifications import NotificationAnswer, NotificationOut
 from app.services import questions
 from app.services.access import get_cow_scoped
 from app.services.notifications import visible_types_filter
-from app.services.access import check_farm_access, scope_to_farms
+from app.services.access import check_farm_access, farm_ids_select
 from typing import List, Optional
 import uuid
 
 router = APIRouter()
+
+
+def _personal(current_user: dict):
+    """A notice for this one person (a route change), wherever its farm is."""
+    return Notification.user_id == current_user["id"]
+
+
+def _farm_wide(current_user: dict):
+    """A farm's notice, on a farm this person may see, of a type their role
+    sees. Josh's change requests (Nov 20): a technician sees no farm notices
+    but the birth check; the farm does not see the technician's birth check."""
+    cond = Notification.user_id.is_(None)
+    allowed = farm_ids_select(current_user)
+    if allowed is not None:
+        cond = cond & Notification.farm_id.in_(allowed)
+    shown = visible_types_filter(current_user["role"], Notification.type)
+    if shown is not None:
+        cond = cond & shown
+    return cond
+
+
+async def _visible(db: AsyncSession, current_user: dict, notification: Optional[Notification]) -> bool:
+    if notification is None:
+        return False
+    if notification.user_id is not None:
+        return notification.user_id == current_user["id"]
+    return (notification.farm_id is not None
+            and await check_farm_access(db, current_user, notification.farm_id))
 
 
 def _out(notification: Notification, read: bool, cow: Optional[Cow] = None,
@@ -52,14 +81,13 @@ async def list_notifications(
             & (NotificationRead.user_id == current_user["id"]),
         )
         .outerjoin(Cow, Cow.id == Notification.cow_id)
+        # Acknowledged by this reader: off their list (Josh, Dec 1).
+        .where(NotificationRead.acknowledged_at.is_(None))
         .order_by(Notification.created_at.desc())
     )
-    stmt = scope_to_farms(stmt, current_user, farm_id, col=Notification.farm_id)
-    # Josh's change requests (Nov 20): a technician sees no farm notices, only
-    # the birth check; the farm does not see the technician's birth check.
-    shown = visible_types_filter(current_user["role"], Notification.type)
-    if shown is not None:
-        stmt = stmt.where(shown)
+    stmt = stmt.where(or_(_personal(current_user), _farm_wide(current_user)))
+    if farm_id:
+        stmt = stmt.where(Notification.farm_id == farm_id)
     if unread_only:
         stmt = stmt.where(receipt.is_(None))
     stmt = stmt.limit(max(1, min(limit, 500)))
@@ -98,7 +126,7 @@ async def mark_read(
 ):
     """Record that THIS user has read it. Idempotent."""
     notification = await db.get(Notification, notification_id)
-    if not notification or not await check_farm_access(db, current_user, notification.farm_id):
+    if not await _visible(db, current_user, notification):
         raise HTTPException(status_code=404, detail="Notification not found")
 
     # Tapping twice, or two devices at once, must not 500 on the primary key.
@@ -126,7 +154,7 @@ async def answer(
     recorded. A No is recorded, and nothing more.
     """
     notice = await db.get(Notification, notification_id, with_for_update=True)
-    if not notice or not await check_farm_access(db, current_user, notice.farm_id):
+    if not await _visible(db, current_user, notice):
         raise HTTPException(status_code=404, detail="Notification not found")
     if current_user["role"] not in questions.ANSWERERS.get(notice.type, ()):
         raise HTTPException(status_code=403, detail="This notice is not yours to answer")
@@ -148,3 +176,27 @@ async def answer(
     if cow is not None:
         await db.refresh(cow)
     return _out(notice, True, cow, current_user["role"])
+
+
+@router.post("/{notification_id}/acknowledge", status_code=204)
+async def acknowledge(
+    notification_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Acknowledge (Josh's change requests, Dec 1): the notice leaves THIS
+    person's list, and only theirs; it counts as read too. Idempotent."""
+    notification = await db.get(Notification, notification_id)
+    if not await _visible(db, current_user, notification):
+        raise HTTPException(status_code=404, detail="Notification not found")
+    now = datetime.now(timezone.utc)
+    await db.execute(
+        pg_insert(NotificationRead)
+        .values(notification_id=notification_id, user_id=current_user["id"], acknowledged_at=now)
+        .on_conflict_do_update(
+            index_elements=[NotificationRead.notification_id, NotificationRead.user_id],
+            set_={"acknowledged_at": now},
+            where=NotificationRead.acknowledged_at.is_(None),
+        )
+    )
+    await db.commit()

@@ -19,6 +19,7 @@ import {
 } from '@/components';
 import { colors, radius, spacing } from '@/theme';
 import { ApiError, errorMessage } from '@/lib/api';
+import { SAVED_FOR_LATER } from '@/lib/outbox';
 import { isValidPastOrTodayDate } from '@/lib/dates';
 import { CowInput, cowById, useAppStore } from '@/store/useAppStore';
 import { useAuthStore } from '@/store/useAuthStore';
@@ -165,10 +166,12 @@ export default function CowEditScreen() {
         maternalSire: maternalSire.trim(),
         doNotBreed: !!doNotBreed,
       };
-      const savedId = await saveCow(input, id);
-      toast.success(
-        isEdit ? 'Cow updated' : `${input.name || input.earTag} added`,
-      );
+      const { id: savedId, queued } = await saveCow(input, id);
+      if (queued) {
+        toast.show(SAVED_FOR_LATER, 'cloud-offline', 'info');
+      } else {
+        toast.success(isEdit ? 'Cow updated' : `${input.name || input.earTag} added`);
+      }
       router.replace({ pathname: '/cow/[id]', params: { id: savedId } });
     } catch (e: any) {
       // POST /cows/ opens this refusal with "Ear tag" (routers/cows.py).

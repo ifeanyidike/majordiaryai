@@ -12,7 +12,7 @@ from app.models.models import (
     NeedlingEnrollment, PregnancyCheck, CalvingRecord, NeedlingRecord, VaccinationRecord, User,
 )
 from app.schemas.cows import (
-    CowCreate, CowUpdate, CowOut, CowHealthBody, CullBody, ExitBody, CowHistory,
+    CowCreate, CowUpdate, CowOut, CowHealthBody, CullBody, DryOffBody, ExitBody, CowHistory,
 )
 from app.services import cow_identity, questions, status_engine
 from app.services.access import scope_to_farms, check_farm_access, get_cow_scoped
@@ -178,7 +178,10 @@ async def create_cow(
     await cow_identity.check_new_animal(
         db, body.farm_id, body.ear_tag, body.herd_id, body.allow_shared_tag)
 
-    cow = Cow(**body.model_dump(exclude={"allow_shared_tag"}))
+    data = body.model_dump(exclude={"allow_shared_tag"})
+    if data["id"] is None:
+        del data["id"]  # named here, unless the phone named her
+    cow = Cow(**data)
     db.add(cow)
     try:
         await db.commit()
@@ -247,7 +250,9 @@ async def update_cow(
     # can give her a dry date or take a heifer's away.
     if "lactation_number" in data and cow.status == CowStatus.pregnant \
             and cow.last_insemination_date:
-        cow.dry_date = status_engine.dry_date_for(cow, cow.last_insemination_date)
+        cow.dry_date = status_engine.dry_date_for(
+            cow, cow.last_insemination_date,
+            await status_engine.farm_dries_off_automatically(db, cow.farm_id))
 
     # Clearing her name when she has no tag (or vice versa) would leave a cow
     # nobody can refer to. ck_cows_has_an_identifier catches it, but only as a
@@ -424,6 +429,53 @@ async def mark_dead(
     cow.exit_reason = body.reason
     await db.commit()
     return {"id": str(cow_id), "status": "dead"}
+
+
+@router.post("/{cow_id}/dry-off", response_model=CowOut)
+async def record_dry_off(
+    cow_id: uuid.UUID,
+    body: DryOffBody,
+    current_user: dict = Depends(require_roles("admin", "technician", "farm")),
+    db: AsyncSession = Depends(get_db),
+):
+    """The farm's own dry-off date (Josh's change requests, Dec 1: "leave it
+    automatic, or let the farm set its own date"). Only on a farm that does
+    not dry off at day 223; the farm itself may record it. She goes Dry on
+    that date and, since the farm moved her itself, the pen change counts as
+    done (she is not asked about, nor put on the Dry Report)."""
+    cow = await get_cow_scoped(db, current_user, cow_id, for_update=True)
+    if await status_engine.farm_dries_off_automatically(db, cow.farm_id):
+        raise HTTPException(
+            status_code=409,
+            detail="This farm's cows are dried off automatically at day 223",
+        )
+    if cow.status != CowStatus.pregnant:
+        raise HTTPException(
+            status_code=409,
+            detail=f"She is {status_words(cow.status)}, so she can't be dried off",
+        )
+    if not status_engine.has_calved(cow):
+        raise HTTPException(
+            status_code=409, detail="A heifer has never been milked, so she is not dried off",
+        )
+    dried = body.dry_date or local_today()
+    if dried > local_today():
+        raise HTTPException(status_code=422, detail="The dry-off date can't be in the future")
+    if cow.last_insemination_date and dried < cow.last_insemination_date:
+        raise HTTPException(
+            status_code=422, detail="The dry-off date can't be before her last insemination",
+        )
+    status_engine.ensure_transition(cow, CowStatus.dry)
+    cow.status = CowStatus.dry
+    cow.dry_date = dried
+    questions.mark_moved_to_dry_pen(cow, dried)
+    await db.commit()
+
+    result = await db.execute(
+        select(Cow).where(Cow.id == cow_id).options(selectinload(Cow.farm))
+    )
+    cow = result.scalar_one()
+    return _cow_dict(cow, cow.farm.name if cow.farm else None)
 
 
 @router.post("/{cow_id}/dry-off-confirm", response_model=CowOut)

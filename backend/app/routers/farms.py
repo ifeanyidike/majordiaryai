@@ -4,13 +4,14 @@ from sqlalchemy import select, func, update, delete
 from sqlalchemy.exc import IntegrityError
 from app.core.database import get_db
 from app.core.auth import get_current_user, require_roles
+from app.core.idempotency import once
 from app.core.timeutils import local_today
 from app.models.models import Farm, FarmVisitAssignment, Cow, CowStatus, User, UserRole
 from app.schemas.farms import (
     FarmCreate, FarmNoteCreate, FarmReassign, FarmUpdate, FarmOut, VisitAssignmentBody,
     VisitAssignmentOut,
 )
-from app.services import messaging, route_days
+from app.services import messaging, route_days, status_engine
 from app.services.access import check_farm_access, scope_to_farms
 from datetime import date
 from typing import List, Optional
@@ -31,7 +32,7 @@ ACTIVE_STATUSES = (CowStatus.calf, CowStatus.heifer, CowStatus.fresh, CowStatus.
 # through to die on the constraint.
 _NON_NULLABLE_FIELDS = {
     "name", "owner_name", "herd_size", "visit_weekdays",
-    "self_inject_needling", "self_vaccinate",
+    "self_inject_needling", "self_vaccinate", "auto_dry_off", "auto_calving",
 }
 
 
@@ -166,6 +167,7 @@ async def update_farm(
     if "assigned_technician_id" in data:
         await _check_assigned_technician(db, data["assigned_technician_id"])
     previous_technician_id = farm.assigned_technician_id
+    dried_off_automatically = farm.auto_dry_off
 
     # exclude_unset: explicit nulls clear nullable fields
     for field, value in data.items():
@@ -173,10 +175,11 @@ async def update_farm(
             continue
         setattr(farm, field, value)
 
-    # Both technicians hear about it, by message rather than by notification:
-    # the one losing the farm loses access to that farm's notifications in the
-    # same breath, so a farm-addressed alert would reach everyone except the
-    # person whose route just changed.
+    if farm.auto_dry_off != dried_off_automatically:
+        await status_engine.apply_dry_off_choice(db, farm)
+
+    # Both technicians hear about it, as an Office Alert and in Notifications
+    # (messaging.announce_route_change).
     if "assigned_technician_id" in data:
         await route_days.hand_over_days(
             db, [farm.id], previous_technician_id, farm.assigned_technician_id,
@@ -191,7 +194,9 @@ async def update_farm(
     return _row_to_dict(result.first())
 
 
-@router.post("/{farm_id}/notes", response_model=FarmOut)
+# A note written with no signal is resent until it gets an answer; with its
+# one-time code it is written once, stamped with the day it was written.
+@router.post("/{farm_id}/notes", response_model=FarmOut, dependencies=[Depends(once)])
 async def append_farm_note(
     farm_id: uuid.UUID,
     body: FarmNoteCreate,

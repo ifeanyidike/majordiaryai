@@ -2,7 +2,9 @@ import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import React, { useEffect, useMemo, useState } from 'react';
 import { FlatList, Pressable, RefreshControl, StyleSheet, View } from 'react-native';
-import { Button, EmptyState, Header, Screen, Text, SkeletonList, useToast } from '@/components';
+import {
+  Button, EmptyState, Header, Screen, Text, SkeletonList, useOfflineBarSpace, useToast,
+} from '@/components';
 import { colors, radius, spacing, status } from '@/theme';
 import { daysSince } from '@/lib/dates';
 import { AppNotification, useAppStore } from '@/store/useAppStore';
@@ -11,6 +13,7 @@ import {
   NotificationType, notificationTypeEnabled, useSettingsStore,
 } from '@/store/useSettingsStore';
 import { errorMessage } from '@/lib/api';
+import { SAVED_FOR_LATER } from '@/lib/outbox';
 
 /** Notification type → icon + accent, drawn from the semantic status palette. */
 // One entry per type the backend actually emits (NOTIFICATION_TYPES). This
@@ -26,6 +29,7 @@ const TYPE_META: Record<NotificationType, { icon: keyof typeof Ionicons.glyphMap
   preg_check:   { icon: 'medkit', color: status.inseminated.fg },
   self_inject:  { icon: 'create', color: status.needling.fg },
   birth_check:  { icon: 'help-circle', color: status.calving.fg },
+  route_change: { icon: 'swap-horizontal', color: status.inseminated.fg },
 };
 
 function metaFor(type: string) {
@@ -43,14 +47,32 @@ function relativeTime(iso: string): string {
 }
 
 export default function NotificationsScreen() {
+  // The last row stays clear of the offline bar.
+  const barSpace = useOfflineBarSpace();
   const router = useRouter();
   const {
     notifications: allNotifications, notificationsLoading, farms, cows,
     fetchNotifications, markNotificationRead, markAllNotificationsRead, answerNotification,
+    acknowledgeNotification,
   } = useAppStore();
   const role = useAuthStore((s) => s.user?.role);
   const toast = useToast();
   const [answering, setAnswering] = useState<string | null>(null);
+  const [acknowledging, setAcknowledging] = useState<string | null>(null);
+
+  // Josh's change requests (Dec 1): Acknowledge takes it off this person's
+  // list, so the list is what is left to do rather than a log.
+  const acknowledge = async (n: AppNotification) => {
+    setAcknowledging(n.id);
+    try {
+      const { queued } = await acknowledgeNotification(n.id);
+      if (queued) toast.show(SAVED_FOR_LATER, 'cloud-offline', 'info');
+    } catch (e: any) {
+      toast.error(errorMessage(e, 'Could not acknowledge it'));
+    } finally {
+      setAcknowledging(null);
+    }
+  };
 
   // Josh's change requests (Nov 20): the farm answers "Moved to dry pen?" on
   // Day 223 and the technician "Has she given birth?" on Day 293. Yes to the
@@ -58,9 +80,11 @@ export default function NotificationsScreen() {
   const answer = async (n: AppNotification, value: 'yes' | 'no') => {
     setAnswering(n.id);
     try {
-      await answerNotification(n.id, value);
+      const { queued } = await answerNotification(n.id, value);
       if (n.type === 'birth_check' && value === 'yes' && n.cowId) {
         router.push({ pathname: '/cow/[id]', params: { id: n.cowId, action: 'calving' } });
+      } else if (queued) {
+        toast.show(SAVED_FOR_LATER, 'cloud-offline', 'info');
       } else {
         toast.success('Answer saved');
       }
@@ -83,7 +107,7 @@ export default function NotificationsScreen() {
   );
   const hiddenCount = allNotifications.length - notifications.length;
 
-  const farmName = (id: string) => farms.find((f) => f.id === id)?.name;
+  const farmName = (id?: string) => (id ? farms.find((f) => f.id === id)?.name : undefined);
   // The message already names her, but the footer is what a technician scans
   // down the list for — and it is the name the farm uses, not just the tag.
   const cowLabel = (id?: string) =>
@@ -92,7 +116,10 @@ export default function NotificationsScreen() {
   const onPress = (n: AppNotification) => {
     if (!n.read) markNotificationRead(n.id);
     if (n.cowId) router.push({ pathname: '/cow/[id]', params: { id: n.cowId } });
-    else if (n.farmId) router.push({ pathname: '/farm/[id]', params: { id: n.farmId } });
+    // A farm taken off your route is no longer yours to open.
+    else if (n.farmId && farmName(n.farmId)) {
+      router.push({ pathname: '/farm/[id]', params: { id: n.farmId } });
+    }
   };
 
   const unread = notifications.filter((n) => !n.read).length;
@@ -102,7 +129,7 @@ export default function NotificationsScreen() {
       <FlatList
         data={notifications}
         keyExtractor={(n) => n.id}
-        contentContainerStyle={{ paddingHorizontal: spacing.xl, paddingBottom: spacing.huge }}
+        contentContainerStyle={{ paddingHorizontal: spacing.xl, paddingBottom: Math.max(spacing.huge, barSpace) }}
         refreshControl={
           <RefreshControl
             refreshing={notificationsLoading}
@@ -155,7 +182,7 @@ export default function NotificationsScreen() {
               icon="notifications-off-outline"
               title="No notifications"
               message={role === 'technician'
-                ? 'Birth checks show up here. Route changes come as Office Alerts.'
+                ? 'Birth checks and route changes show up here.'
                 : 'Dry-offs, cows ready to breed and cows needing a decision show up here.'}
             />
           )
@@ -179,7 +206,8 @@ export default function NotificationsScreen() {
                     cannot act on "she is due" until they know whose barn. */}
                 <View style={styles.topLine}>
                   <Text variant="label" color={meta.color} numberOfLines={1} style={styles.flex1}>
-                    {farmName(n.farmId) ?? 'Unassigned farm'}
+                    {farmName(n.farmId)
+                      ?? (n.type === 'route_change' ? 'Route change' : 'Unassigned farm')}
                   </Text>
                   <Text variant="caption" color={colors.textMuted}>
                     {relativeTime(n.createdAt)}
@@ -208,6 +236,12 @@ export default function NotificationsScreen() {
                     Answered {n.answer === 'yes' ? 'Yes' : 'No'}
                   </Text>
                 ) : null}
+                {/* On every notice, a question too (Josh, Dec 1: "all should
+                    have acknowledge button"): it leaves this person's list,
+                    answered or not. */}
+                <Button compact variant="secondary" label="Acknowledge" icon="checkmark"
+                        style={styles.acknowledge} loading={acknowledging === n.id}
+                        disabled={answering === n.id} onPress={() => acknowledge(n)} />
               </View>
               {!n.read ? <View style={styles.dot} /> : null}
             </Pressable>
@@ -227,6 +261,7 @@ const styles = StyleSheet.create({
     marginBottom: spacing.hairline,
   },
   answers: { flexDirection: 'row', gap: spacing.sm, marginTop: spacing.sm },
+  acknowledge: { alignSelf: 'flex-start', marginTop: spacing.sm },
   cowLine: {
     flexDirection: 'row',
     alignItems: 'center',

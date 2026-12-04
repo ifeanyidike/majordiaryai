@@ -99,12 +99,10 @@ async def list_messages(
     # Inbox plus outbox, for everyone. The recipient needs the message; the
     # sender needs to see that it went, which is how an owner knows their
     # alarm was actually raised.
-    received = Message.recipient_id == current_user["id"]
-    if channel is MessageChannel.alarm:
-        # An acknowledged alarm leaves the list of the person who received
-        # it (Josh's change requests, Nov 20). The sender still sees it, and
-        # that it was acknowledged.
-        received = received & Message.acknowledged_at.is_(None)
+    # An acknowledged message leaves the list of the person who received it
+    # (Josh's change requests: alarms Nov 20, Office Alerts Dec 1). The sender
+    # still sees what they sent.
+    received = (Message.recipient_id == current_user["id"]) & Message.acknowledged_at.is_(None)
     stmt = select(Message).where(
         Message.channel == channel,
         received | (Message.sender_id == current_user["id"]),
@@ -124,13 +122,14 @@ async def unread_counts(
 ):
     """Both badges in one call — the dashboard shows them side by side."""
     # An alarm counts until it is acknowledged (Josh's change requests,
-    # Nov 20: "Not yet" keeps it waiting); an office alert until it is read.
+    # Nov 20: "Not yet" keeps it waiting); an office alert until it is read
+    # or acknowledged (Dec 1: Acknowledge takes it off the list).
     rows = await db.execute(
         select(Message.channel, func.count())
         .where(
             Message.recipient_id == current_user["id"],
-            ((Message.channel == MessageChannel.alarm) & Message.acknowledged_at.is_(None))
-            | ((Message.channel == MessageChannel.office_alert) & Message.read_at.is_(None)),
+            Message.acknowledged_at.is_(None),
+            (Message.channel == MessageChannel.alarm) | Message.read_at.is_(None),
         )
         .group_by(Message.channel)
     )
@@ -261,16 +260,16 @@ async def acknowledge(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """The recipient acknowledges an alarm or note: "I've seen it and I'll
-    handle it" (Josh's change requests, Nov 20). It then leaves their list
-    and their badge. Idempotent."""
+    """The recipient acknowledges an alarm, a note or an Office Alert: "I've
+    seen it and I'll handle it" (Josh's change requests, Nov 20 and Dec 1).
+    It then leaves their list and their badge, and counts as read. Idempotent."""
     message = await db.get(Message, message_id, with_for_update=True)
     if message is None or message.recipient_id != current_user["id"]:
         raise HTTPException(status_code=404, detail="Message not found")
-    if message.channel is not MessageChannel.alarm:
-        raise HTTPException(status_code=422, detail="Only an alarm or a note is acknowledged")
     if message.acknowledged_at is None:
-        message.acknowledged_at = datetime.now(timezone.utc)
+        now = datetime.now(timezone.utc)
+        message.acknowledged_at = now
+        message.read_at = message.read_at or now
         await db.commit()
         await db.refresh(message)
     return (await _hydrate(db, [message]))[0]

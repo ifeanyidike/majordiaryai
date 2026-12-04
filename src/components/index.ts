@@ -33,6 +33,6 @@ export { SharedTagQuestion } from './SharedTagQuestion';
 export { Text } from './Text';
 export { YesNoField } from './YesNoField';
 export { ModalToastHost, ToastHost, useToast } from './Toast';
-export { OfflineBar, syncedLabel } from './OfflineBar';
+export { OfflineBar, syncedLabel, useOfflineBarSpace } from './OfflineBar';
 
 export { Skeleton, SkeletonCard, SkeletonList, SkeletonRow, SkeletonStats } from './Skeleton';

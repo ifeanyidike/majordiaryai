@@ -79,10 +79,15 @@ function add(item: PendingSave) {
 export const pendingFor = (items: PendingSave[], cowId: string) =>
   items.filter((i) => i.cowId === cowId);
 
+/** What a form says when its save is waiting for signal. */
+export const SAVED_FOR_LATER = 'Saved on this phone — it will be sent when you have signal';
+
 export interface SaveResult<T> {
   /** True when it is waiting to be sent; `data` is then undefined. */
   queued: boolean;
   data?: T;
+  /** The waiting save's key (PendingSave.key), while it waits. */
+  key?: string;
 }
 
 /**
@@ -111,7 +116,7 @@ export async function saveOutcome<T = unknown>(input: {
   if (!canTry() || waitingBehind) {
     add(item);
     if (waitingBehind) syncPending();
-    return { queued: true };
+    return { queued: true, key: item.key };
   }
   try {
     const data = await api.sendOnce<T>(item.method, item.path, item.body, item.key, item.createdAt);
@@ -119,7 +124,7 @@ export async function saveOutcome<T = unknown>(input: {
   } catch (e) {
     if (!noAnswer(e)) throw e;
     add(item);
-    return { queued: true };
+    return { queued: true, key: item.key };
   }
 }
 
@@ -157,7 +162,9 @@ export async function syncPending(): Promise<number> {
         }
         // The server fell over: nothing was saved (one transaction). Not this
         // save's fault; keep it, and its cow's later saves, for next time.
-        if (e instanceof ApiError && e.status >= 500) {
+        // Likewise "too many, wait" (429): alarms written with no signal all
+        // go at once, past the server's 5 in 10 minutes; they go after it.
+        if (e instanceof ApiError && (e.status >= 500 || e.status === 429)) {
           stopped = true;
           if (item.cowId) blocked.add(item.cowId);
           continue;

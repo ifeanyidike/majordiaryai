@@ -26,6 +26,7 @@ from app.models.models import (
     Farm, FarmVisitAssignment, Message, MessageChannel, User, UserRole,
 )
 from app.services import push
+from app.services.notifications import create_notification
 
 
 async def send(
@@ -102,17 +103,18 @@ async def announce_route_change(
     new_technician_id: Optional[uuid.UUID],
     when: Optional[str] = None,
 ) -> int:
-    """Tell both technicians when farms move between them.
+    """Tell both technicians when farms move between them: an Office Alert,
+    and the same words in their Notifications (Josh's change requests, Dec 1:
+    "so a technician gaining or losing a farm sees it wherever they are
+    looking").
 
-    Both, and by message rather than by notification, because the one who most
-    needs to know is the one being taken OFF the farm -- and by the time the
-    change is saved they can no longer see that farm's notifications at all.
-    A farm-addressed alert would reach everyone except the person whose day
-    just changed.
+    The notice is addressed to the technician, not to the farm: the one who
+    most needs to know is the one being taken OFF the farm, and by the time the
+    change is saved they can no longer see that farm's notices at all.
 
-    One message each however many farms move (Routes, test results Nov 10:
-    "two notifications are sent"). A single farm is linked, so the message
-    opens it.
+    One of each per technician however many farms move (Routes, test results
+    Nov 10: "two notifications are sent"). A single farm is linked, so both
+    open it.
     """
     if previous_technician_id == new_technician_id:
         return 0
@@ -125,17 +127,14 @@ async def announce_route_change(
     farm_id = farms[0].id if one else None
     day = f" on {when}" if when else ""
     sent = 0
-    if previous_technician_id is not None:
-        await send_office_alert(
-            db, admin_id, previous_technician_id,
-            f"{names} {'is' if one else 'are'} no longer on your route{day}.", farm_id=farm_id,
-        )
-        sent += 1
-    if new_technician_id is not None:
-        await send_office_alert(
-            db, admin_id, new_technician_id,
-            f"{names} {'has' if one else 'have'} been added to your route{day}.", farm_id=farm_id,
-        )
+    for technician_id, text in (
+        (previous_technician_id, f"{names} {'is' if one else 'are'} no longer on your route{day}."),
+        (new_technician_id, f"{names} {'has' if one else 'have'} been added to your route{day}."),
+    ):
+        if technician_id is None:
+            continue
+        await send_office_alert(db, admin_id, technician_id, text, farm_id=farm_id)
+        create_notification(db, farm_id, None, "route_change", text, user_id=technician_id)
         sent += 1
     return sent
 

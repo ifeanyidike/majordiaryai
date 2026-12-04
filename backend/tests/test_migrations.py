@@ -56,6 +56,7 @@ def test_schema_is_not_stale():
         "notification_reads",        # 0011
         "breed_anyway",              # 0023
         "infection_detail",          # 0023
+        "auto_dry_off",              # 0027
     ]:
         assert expected in sql, f"schema.sql is missing {expected!r} — re-run scripts/dump_schema.sh"
     assert "do_not_inseminate" not in sql, "dropped in 0024 — re-run scripts/dump_schema.sh"

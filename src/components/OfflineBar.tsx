@@ -19,15 +19,12 @@ export function syncedLabel(at: number | null): string {
   return `${d.toLocaleDateString([], { day: 'numeric', month: 'short' })} ${time}`;
 }
 
-/**
- * Offline mode, on every screen (Josh's Part A platform tests: "The app opens
- * offline and shows when it last synced"). Shown only when there is something
- * to say: no signal, saves waiting, or saves the server refused. Tapping it
- * opens the Sync screen.
- */
-export function OfflineBar() {
-  const router = useRouter();
-  const insets = useSafeAreaInsets();
+/** Where the bar sits above the bottom of the screen, and the room it takes. */
+const BAR_OFFSET = 72;
+const BAR_ROOM = 56;
+
+/** What the bar says, or null while it is hidden. */
+function useOfflineBarState(): { text: string; tone: string; icon: keyof typeof Ionicons.glyphMap } | null {
   const online = useNet((s) => s.online);
   const userId = useAuthStore((s) => s.user?.id);
   const lastSyncedAt = useAppStore((s) => s.lastSyncedAt);
@@ -54,12 +51,36 @@ export function OfflineBar() {
     text = syncing ? `Syncing ${plural(waiting)}…` : `${plural(waiting)} waiting to sync`;
     icon = 'cloud-upload';
   }
-  if (!text) return null;
+  return text ? { text, tone, icon } : null;
+}
+
+/**
+ * Room to leave under a scrolling list while the bar is showing. The bar
+ * floats over the screen, so without it the last row sat under the bar: the
+ * last cow in a herd could not be tapped, a tap opened the Sync screen.
+ */
+export function useOfflineBarSpace(): number {
+  const insets = useSafeAreaInsets();
+  return useOfflineBarState() ? insets.bottom + BAR_OFFSET + BAR_ROOM : 0;
+}
+
+/**
+ * Offline mode, on every screen (Josh's Part A platform tests: "The app opens
+ * offline and shows when it last synced"). Shown only when there is something
+ * to say: no signal, saves waiting, or saves the server refused. Tapping it
+ * opens the Sync screen.
+ */
+export function OfflineBar() {
+  const router = useRouter();
+  const insets = useSafeAreaInsets();
+  const bar = useOfflineBarState();
+  if (!bar) return null;
+  const { text, tone, icon } = bar;
 
   return (
     <Pressable
       onPress={() => router.push('/sync')}
-      style={[styles.bar, { bottom: insets.bottom + 72 }]}
+      style={[styles.bar, { bottom: insets.bottom + BAR_OFFSET }]}
       accessibilityRole="button"
       accessibilityLabel={text}
     >

@@ -583,16 +583,16 @@ def _calving_due(ctx: WorklistContext) -> List[ReportRow]:
 
 
 def _fresh(ctx: WorklistContext) -> List[ReportRow]:
-    """Cows that have just calved, cows due to, and cows the old day-283 rule
-    ASSUMED had.
+    """Cows that have just calved, cows due to, and cows the day-283 rule
+    ASSUMED had (a farm that calves automatically, or any farm before Nov 5).
 
     For a recorded calving the action is the post-calving check. For the rest
-    it is recording the calving itself. A cow at her due date stays Dry until
-    someone says she calved (test results, Nov 5), so this is where she is
-    asked after: Upcoming Calvings is a reference list, and on that alone a
-    late cow would be on nobody's work. For an assumed calving her lactation
-    is one short, her calving date is a guess, and her calf does not exist;
-    nothing assumes one any more, and the cows it happened to wait here.
+    it is recording the calving itself. Unless her farm calves automatically,
+    a cow at her due date stays as she is until someone says she calved (test
+    results, Nov 5), so this is where she is asked after: Upcoming Calvings is
+    a reference list, and on that alone a late cow would be on nobody's work.
+    For an assumed calving her lactation is one short, her calving date is a
+    guess, and her calf does not exist, so she waits here until it is recorded.
     """
     rows = []
     for cow in ctx.cows:

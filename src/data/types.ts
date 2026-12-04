@@ -106,6 +106,12 @@ export interface Farm {
   selfInjectNeedling?: boolean;
   /** …and the post-calving 2cc vaccine. */
   selfVaccinate?: boolean;
+  /** Asked when the farm is created (Josh, Dec 1): the app dries her off at
+   *  day 223 (true), or the farm records its own dry-off (false). */
+  autoDryOff?: boolean;
+  /** The app makes her Fresh at day 283 (true), or the farm records its own
+   *  calvings (false). */
+  autoCalving?: boolean;
   /** Display label for the schedule, e.g. "Mon–Sat". */
   visitScheduleLabel?: string;
   vetId: string;

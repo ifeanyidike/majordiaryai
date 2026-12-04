@@ -2,6 +2,7 @@ import React from 'react';
 import { RefreshControl, ScrollView, StyleSheet, View, ViewStyle } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { colors, spacing } from '@/theme';
+import { useOfflineBarSpace } from './OfflineBar';
 
 /** Content column cap so screens stay readable on tablets / large devices */
 const MAX_CONTENT_WIDTH = 720;
@@ -34,6 +35,7 @@ export function Screen({
   contentStyle,
 }: ScreenProps) {
   const insets = useSafeAreaInsets();
+  const barSpace = useOfflineBarSpace();
   const padding: ViewStyle = {
     paddingTop: topInset ? insets.top + spacing.sm : 0,
     paddingHorizontal: padded ? spacing.xl : 0,
@@ -51,7 +53,8 @@ export function Screen({
     <ScrollView
       style={[styles.root, style]}
       // Clear of Android's navigation bar, which draws over the app.
-      contentContainerStyle={[padding, { paddingBottom: spacing.huge * 2 + insets.bottom }, contentStyle]}
+      // Clear of the offline bar too, while it shows.
+      contentContainerStyle={[padding, { paddingBottom: Math.max(spacing.huge * 2 + insets.bottom, barSpace) }, contentStyle]}
       showsVerticalScrollIndicator={false}
       keyboardShouldPersistTaps="handled"
       refreshControl={

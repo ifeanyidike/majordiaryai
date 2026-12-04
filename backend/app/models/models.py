@@ -148,6 +148,15 @@ class Farm(Base):
     self_vaccinate: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("false"), default=False,
     )
+    # Asked when the farm is created (Josh's change requests, Dec 1): does the
+    # app dry her off at day 223, and make her Fresh at day 283, or does the
+    # farm record its own dates? Existing farms keep today's behaviour.
+    auto_dry_off: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true"), default=True,
+    )
+    auto_calving: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false"), default=False,
+    )
     notes: Mapped[Optional[str]] = mapped_column(String)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
 
@@ -520,7 +529,13 @@ class Notification(Base):
     __tablename__ = "notifications"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    farm_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("farms.id"), nullable=False)
+    # Empty only on a notice for one person that names several farms.
+    farm_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("farms.id"))
+    # A notice for one person (a route change), not for everyone on the farm:
+    # shown to them alone, even after they have lost access to the farm.
+    user_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), index=True,
+    )
     cow_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("cows.id"))
     type: Mapped[str] = mapped_column(String, nullable=False)
     message: Mapped[str] = mapped_column(String, nullable=False)
@@ -565,6 +580,8 @@ class NotificationRead(Base):
     read_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("now()"), nullable=False,
     )
+    # Acknowledge (Josh's change requests, Dec 1): off this reader's list.
+    acknowledged_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
 
 
 class Message(Base):

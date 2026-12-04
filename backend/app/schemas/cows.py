@@ -13,6 +13,10 @@ from app.schemas.vaccinations import VaccinationOut
 
 
 class CowCreate(BaseModel):
+    # Named by the phone when she is added with no signal (Josh's change
+    # requests, Dec 1), so the records made on her before she reaches the
+    # server can be filed under her. Otherwise the server names her.
+    id: Optional[UUID] = None
     # Either will do, but not neither. Some farms tag, some name, some do
     # both; the database enforces the same rule (ck_cows_has_an_identifier),
     # and catching it here turns a 500 on the constraint into a 422 that says
@@ -120,6 +124,13 @@ class CowOut(BaseModel):
 class CowHealthBody(BaseModel):
     health_status: HealthStatus
     notes: Optional[str] = None
+
+
+class DryOffBody(BaseModel):
+    """The farm's own dry-off (Farm.auto_dry_off off): the day she was dried
+    off. Defaults to today (farm-local, or the day it was recorded on the
+    phone)."""
+    dry_date: Optional[date] = None
 
 
 class CullBody(BaseModel):

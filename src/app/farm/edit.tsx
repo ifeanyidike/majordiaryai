@@ -14,6 +14,7 @@ import {
   SectionHeader,
   Text,
   useToast,
+  YesNoField,
 } from '@/components';
 import { colors, radius, spacing } from '@/theme';
 import { FarmInput, farmById, useAppStore } from '@/store/useAppStore';
@@ -63,6 +64,10 @@ export default function FarmEditScreen() {
   const [weekdays, setWeekdays] = useState<number[]>(MON_SAT);
   const [selfInject, setSelfInject] = useState(false);
   const [selfVaccinate, setSelfVaccinate] = useState(false);
+  // Asked when the farm is created (Josh's change requests, Dec 1); nothing is
+  // picked until it is answered, and a new farm cannot be saved without both.
+  const [autoDryOff, setAutoDryOff] = useState<boolean | null>(null);
+  const [autoCalving, setAutoCalving] = useState<boolean | null>(null);
   const [notes, setNotes] = useState('');
   const [saving, setSaving] = useState(false);
   const [touched, setTouched] = useState(false);
@@ -87,6 +92,8 @@ export default function FarmEditScreen() {
     setWeekdays(existing.visitWeekdays?.length ? existing.visitWeekdays : MON_SAT);
     setSelfInject(existing.selfInjectNeedling ?? false);
     setSelfVaccinate(existing.selfVaccinate ?? false);
+    setAutoDryOff(existing.autoDryOff ?? true);
+    setAutoCalving(existing.autoCalving ?? false);
     setNotes(existing.notes?.[0] ?? '');
   }, [existing?.id]);
 
@@ -97,8 +104,9 @@ export default function FarmEditScreen() {
     if (email.trim() && !EMAIL_RE.test(email.trim())) e.email = 'Enter a valid email address';
     if (herdSize.trim() && !/^\d+$/.test(herdSize.trim())) e.herdSize = 'Numbers only';
     if (weekdays.length === 0) e.weekdays = 'Pick at least one visit day';
+    if (autoDryOff === null || autoCalving === null) e.cycle = 'Answer both questions';
     return e;
-  }, [name, owner, email, herdSize, weekdays]);
+  }, [name, owner, email, herdSize, weekdays, autoDryOff, autoCalving]);
 
   const valid = Object.keys(errors).length === 0;
 
@@ -153,6 +161,8 @@ export default function FarmEditScreen() {
         visitWeekdays: weekdays,
         selfInjectNeedling: selfInject,
         selfVaccinate: selfVaccinate,
+        autoDryOff: autoDryOff ?? true,
+        autoCalving: autoCalving ?? false,
         notes: notes.trim(),
       };
       const savedId = await saveFarm(input, id);
@@ -291,6 +301,38 @@ export default function FarmEditScreen() {
             onValueChange={setSelfVaccinate}
           />
         </View>
+
+        <SectionHeader title="Dry-off and calving" />
+        <Text variant="caption" color={colors.textMuted} style={styles.blurb}>
+          Decided once for this farm, then used for every cow.
+        </Text>
+        <YesNoField
+          label="Dry off automatically at day 223?"
+          value={autoDryOff}
+          onChange={setAutoDryOff}
+        />
+        <Text variant="caption" color={colors.textMuted} style={styles.blurb}>
+          {autoDryOff === null
+            ? 'Yes: the app makes her Dry 223 days after her insemination and asks the farm to move her to the dry pen. No: the farm records each dry-off date itself.'
+            : autoDryOff
+              ? 'The app makes her Dry 223 days after her insemination and asks the farm to move her to the dry pen.'
+              : 'The farm records each dry-off date itself.'}
+        </Text>
+        <YesNoField
+          label="Calve automatically at day 283?"
+          value={autoCalving}
+          onChange={setAutoCalving}
+        />
+        <Text variant="caption" color={colors.textMuted} style={styles.blurb}>
+          {autoCalving === null
+            ? 'Yes: the app makes her Fresh 283 days after her insemination; record the calving to add the calf. No: the farm records each calving itself.'
+            : autoCalving
+              ? 'The app makes her Fresh 283 days after her insemination; record the calving to add the calf.'
+              : 'The farm records each calving itself.'}
+        </Text>
+        {err('cycle') ? (
+          <Text variant="caption" color={colors.danger} style={styles.blurb}>{errors.cycle}</Text>
+        ) : null}
 
         <SectionHeader title="Assigned Technician" />
         {technicians.length === 0 ? (

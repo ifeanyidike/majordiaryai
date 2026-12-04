@@ -12,6 +12,7 @@ import {
   StatusPill,
   Text,
   SkeletonList,
+  useOfflineBarSpace,
 } from '@/components';
 import { colors, radius, shadows, spacing, useMotion } from '@/theme';
 import { emptyReport, knownReportType } from '@/data/reports';
@@ -48,6 +49,8 @@ const ROW_PILL_LABEL: Record<string, string> = {
 const HEAT_REPORTS = ['heat', 'prostaglandin', 'breed-today'];
 
 export default function ReportDetailScreen() {
+  // The last row stays clear of the offline bar.
+  const barSpace = useOfflineBarSpace();
   const motion = useMotion();
   const { type, farmId } = useLocalSearchParams<{ type: string; farmId?: string }>();
   const router = useRouter();
@@ -102,7 +105,7 @@ export default function ReportDetailScreen() {
       <FlatList
         data={list}
         keyExtractor={(cow) => cow.cowId}
-        contentContainerStyle={{ paddingHorizontal: spacing.xl, paddingBottom: spacing.huge }}
+        contentContainerStyle={{ paddingHorizontal: spacing.xl, paddingBottom: Math.max(spacing.huge, barSpace) }}
         refreshControl={
           <RefreshControl
             refreshing={worklistLoading && !!worklist}
