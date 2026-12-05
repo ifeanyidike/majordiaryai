@@ -16,7 +16,7 @@ import { FormInput, FormLabel } from './FormField';
 import { SharedTagQuestion } from './SharedTagQuestion';
 import { YesNoField } from './YesNoField';
 import { HEAT_WINDOW, MIN_DAYS_POST_CALVING_TO_BREED } from '@/data/reports';
-import { api, ApiError, isApiConfigured, errorMessage } from '@/lib/api';
+import { ApiError, isApiConfigured, errorMessage } from '@/lib/api';
 import { SAVED_FOR_LATER, saveOutcome, useOutbox } from '@/lib/outbox';
 import {
   daysBetween, daysSince, isValidPastOrTodayDate, isValidStartDate, START_DATE_LOOKAHEAD_DAYS,
@@ -1438,20 +1438,10 @@ export function VaccinationForm({ cow, onCancel, onComplete }: FormProps) {
         administered_at: `${date}T${time}:00`,
         notes: notes.trim() || null,
       };
-      // Complete the cow's pending scheduled record if she has one — checked
-      // via her own record list, not /vaccinations/due, which only covers the
-      // 30-50-day post-calving window and missed every other scheduled vaccine.
-      const records = await api.get<{ id: string; completed: boolean; scheduled_date: string }[]>(
-        `/vaccinations/cow/${cow.id}`,
-      );
-      const pending = records.find((r) => !r.completed && r.scheduled_date <= todayISO());
-      if (pending) {
-        if ((await record(cow, 'Vaccination', `/vaccinations/${pending.id}/complete`, body, 'PATCH')).queued) return queuedDone(onComplete);
-      } else {
-        // Nothing scheduled (e.g. an imported cow's post-calving shot) —
-        // record it ad-hoc rather than telling the technician "no".
-        if ((await record(cow, 'Vaccination', `/vaccinations/cow/${cow.id}`, body, 'POST')).queued) return queuedDone(onComplete);
-      }
+      // The server completes her scheduled vaccination if one is due, else
+      // records this one as given. Looking her schedule up here first needed
+      // signal, so with none she could not be vaccinated.
+      if ((await record(cow, 'Vaccination', `/vaccinations/cow/${cow.id}`, body, 'POST')).queued) return queuedDone(onComplete);
       toast.success(`Vaccination recorded for ${cow.label}`);
       onComplete();
     } catch (e: any) {
@@ -1568,11 +1558,16 @@ export function EnrollForm({ cow, onCancel, onComplete }: FormProps) {
     }
     setSavingHealth(true);
     try {
-      if ((await record(cow, 'Health check', `/cows/${cow.id}/health`, { health_status: value }, 'POST')).queued) return queuedDone(onComplete);
+      const sent = await record(cow, 'Health check', `/cows/${cow.id}/health`, { health_status: value }, 'POST');
       if (value === 'sick') {
+        if (sent.queued) return queuedDone(onComplete);
         toast.show('Marked sick — recheck her in 7 days; she stays on the Open list.', 'medkit', 'success');
         onComplete();
       } else {
+        // On to the protocol, with or without signal: closing here left no
+        // way to enroll her offline, since the form asks her health first
+        // every time. If this check is waiting to send, the enrolment waits
+        // behind it.
         setHealthConfirmed(true);
       }
     } catch (e: any) {

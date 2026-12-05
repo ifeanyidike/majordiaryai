@@ -21,6 +21,14 @@ export interface OfflineCopy {
   worklist: unknown | null;
   worklistFetchedOn: string | null;
   bulls: Record<string, unknown[]>;
+  /** Notices, Office Alerts and Alarms with their counts, and the admin's
+   *  technician list: so they can be answered and acknowledged when the app
+   *  is reopened with no signal (Josh's change requests, Dec 1). Missing in
+   *  a copy an older app wrote. */
+  notifications?: unknown[];
+  messages?: { alarm: unknown[]; office_alert: unknown[] };
+  unreadMessages?: { alarm: number; office_alert: number };
+  technicians?: unknown[];
 }
 
 const file = () => new File(Paths.document, 'offline-copy.json');

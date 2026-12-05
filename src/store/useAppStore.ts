@@ -815,15 +815,31 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   fillFromCopy: (copy) =>
     // Only what has not come from the server yet: a load that already
-    // succeeded is newer than any copy.
-    set((s) => ({
-      farms: s.farms.length ? s.farms : (copy.farms as Farm[]),
-      cows: s.cows.length ? s.cows : (copy.cows as Cow[]),
-      worklist: s.worklist ?? (copy.worklist as Worklist | null),
-      worklistFetchedOn: s.worklist ? s.worklistFetchedOn : copy.worklistFetchedOn,
-      bulls: Object.keys(s.bulls).length ? s.bulls : (copy.bulls as Record<string, Bull[]>),
-      lastSyncedAt: s.lastSyncedAt ?? copy.lastSyncedAt,
-    })),
+    // succeeded is newer than any copy. Notices and messages are often
+    // empty, so "not loaded" is "still the list the store started with".
+    set((s) => {
+      const fresh = <T,>(now: T, start: T, kept: T | undefined): T =>
+        now === start && kept !== undefined ? kept : now;
+      return {
+        farms: s.farms.length ? s.farms : (copy.farms as Farm[]),
+        cows: s.cows.length ? s.cows : (copy.cows as Cow[]),
+        worklist: s.worklist ?? (copy.worklist as Worklist | null),
+        worklistFetchedOn: s.worklist ? s.worklistFetchedOn : copy.worklistFetchedOn,
+        bulls: Object.keys(s.bulls).length ? s.bulls : (copy.bulls as Record<string, Bull[]>),
+        lastSyncedAt: s.lastSyncedAt ?? copy.lastSyncedAt,
+        notifications: fresh(s.notifications, initialData.notifications,
+          copy.notifications as AppNotification[] | undefined),
+        messages: {
+          alarm: fresh<AppMessage[]>(s.messages.alarm, initialData.messages.alarm,
+            copy.messages?.alarm as AppMessage[] | undefined),
+          office_alert: fresh<AppMessage[]>(s.messages.office_alert, initialData.messages.office_alert,
+            copy.messages?.office_alert as AppMessage[] | undefined),
+        },
+        unreadMessages: fresh(s.unreadMessages, initialData.unreadMessages, copy.unreadMessages),
+        technicians: fresh(s.technicians, initialData.technicians,
+          copy.technicians as StaffUser[] | undefined),
+      };
+    }),
 
   ensureWorklist: () => {
     const { worklist, worklistFetchedOn, worklistLoading, fetchWorklist } = get();
@@ -1485,8 +1501,9 @@ export const useAppStore = create<AppState>((set, get) => ({
           })),
       });
     } catch {
-      // Non-fatal: the farm form still saves, just without a picker.
-      set({ technicians: [] });
+      // Keep the list from before: with no signal the admin can still pick a
+      // technician for an Office Alert, which waits to send. Never loaded,
+      // it stays empty and the farm form still saves without a picker.
     }
   },
 

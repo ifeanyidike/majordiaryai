@@ -6,6 +6,12 @@ import { onReconnect } from './net';
 import { readCopy, writeCopy } from './offlineCopy';
 import { syncPending, useOutbox } from './outbox';
 
+/** What the copy on the phone keeps; a change to any of them rewrites it. */
+const KEPT = [
+  'farms', 'cows', 'worklist', 'bulls', 'lastSyncedAt',
+  'notifications', 'messages', 'unreadMessages', 'technicians',
+] as const;
+
 /**
  * Offline mode for one signed-in person (Josh's Part A platform tests). Fills
  * the screens from the copy kept on the phone, keeps that copy up to date,
@@ -23,8 +29,7 @@ export function startOfflineMode(userId: string): () => void {
   let timer: ReturnType<typeof setTimeout> | null = null;
   const stopCopy = useAppStore.subscribe((s, prev) => {
     if (s.lastSyncedAt == null) return;
-    if (s.farms === prev.farms && s.cows === prev.cows && s.worklist === prev.worklist
-        && s.bulls === prev.bulls && s.lastSyncedAt === prev.lastSyncedAt) return;
+    if (KEPT.every((k) => s[k] === prev[k])) return;
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
       const now = useAppStore.getState();
@@ -34,6 +39,8 @@ export function startOfflineMode(userId: string): () => void {
         v: 1, userId, lastSyncedAt: now.lastSyncedAt,
         farms: now.farms, cows: now.cows, worklist: now.worklist,
         worklistFetchedOn: now.worklistFetchedOn, bulls: now.bulls,
+        notifications: now.notifications, messages: now.messages,
+        unreadMessages: now.unreadMessages, technicians: now.technicians,
       });
     }, 2000);
   });

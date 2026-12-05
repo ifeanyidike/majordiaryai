@@ -62,19 +62,35 @@ async def vaccinations_due(
     ]
 
 
+def _mark_given(record: VaccinationRecord, body: VaccinationCompleteBody, administered_at, user_id) -> None:
+    record.completed = True
+    record.administered_at = administered_at
+    record.completed_date = to_local_date(administered_at)
+    record.vaccine_name = body.vaccine_name
+    record.lot_number = body.lot_number
+    record.technician_id = user_id
+    if body.notes:
+        record.notes = body.notes
+
+
 @router.post("/cow/{cow_id}", response_model=VaccinationOut, status_code=201)
-async def record_adhoc_vaccination(
+async def record_cow_vaccination(
     cow_id: uuid.UUID,
     body: VaccinationCompleteBody,
     current_user: dict = Depends(require_roles("admin", "technician")),
     db: AsyncSession = Depends(get_db),
 ):
-    """Record a vaccination that was never scheduled.
+    """Record a vaccination given to a cow.
 
-    An imported cow has no auto-scheduled calving-linked record, so her Post
-    Calving row had nothing to complete — the report showed work with no way to
-    clear it. This creates the record already completed; the Post Calving
-    report clears on any completed vaccination in the current lactation.
+    Her latest scheduled vaccination due by the day it is entered is the one
+    completed, even when the shot is dated earlier. With none due it is
+    recorded as given: an imported cow has no auto-scheduled calving-linked
+    record, so her Post Calving row had nothing to complete, and the report
+    clears on any completed vaccination in the current lactation.
+
+    The schedule is looked up here, not on the phone: a vaccination saved with
+    no signal (Josh's change requests, Dec 1, point 5) is matched to it when
+    it arrives, as of the day it was entered (Recorded-At).
     """
     cow = await get_cow_scoped(db, current_user, cow_id, for_update=True)
     if cow.status in TERMINAL_STATUSES:
@@ -88,18 +104,21 @@ async def record_adhoc_vaccination(
     if administered_on > local_today():
         raise HTTPException(status_code=422, detail="The vaccination date can't be in the future")
 
-    record = VaccinationRecord(
-        cow_id=cow.id,
-        scheduled_date=administered_on,
-        completed=True,
-        completed_date=administered_on,
-        administered_at=administered_at,
-        vaccine_name=body.vaccine_name,
-        lot_number=body.lot_number,
-        technician_id=current_user["id"],
-        notes=body.notes,
-    )
-    db.add(record)
+    record = (await db.execute(
+        select(VaccinationRecord)
+        .where(
+            VaccinationRecord.cow_id == cow.id,
+            VaccinationRecord.completed.is_(False),
+            VaccinationRecord.scheduled_date <= local_today(),
+        )
+        .order_by(VaccinationRecord.scheduled_date.desc())
+        .limit(1)
+        .with_for_update()
+    )).scalar_one_or_none()
+    if record is None:
+        record = VaccinationRecord(cow_id=cow.id, scheduled_date=administered_on)
+        db.add(record)
+    _mark_given(record, body, administered_at, current_user["id"])
     await db.commit()
     await db.refresh(record)
     return record
@@ -144,15 +163,7 @@ async def complete_vaccination(
     if to_local_date(administered_at) > local_today():
         raise HTTPException(status_code=422, detail="The vaccination date can't be in the future")
 
-    record.completed = True
-    record.administered_at = administered_at
-    record.completed_date = to_local_date(administered_at)
-    record.vaccine_name = body.vaccine_name
-    record.lot_number = body.lot_number
-    record.technician_id = current_user["id"]
-    if body.notes:
-        record.notes = body.notes
-
+    _mark_given(record, body, administered_at, current_user["id"])
     await db.commit()
     await db.refresh(record)
     return record
