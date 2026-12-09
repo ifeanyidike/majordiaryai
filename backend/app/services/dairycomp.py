@@ -52,6 +52,8 @@ DC_DRY50_LEAD_DAYS = 50
 _BRED = ("BRED", "PREG", "DRY")
 # Calved, not carrying: fresh until day 70 (on a breeding day), then open.
 _CALVED_OPEN = ("FRESH", "NO BRED", "OK/OPEN")
+# One status, spelled another way by another farm's export (Dec 2026).
+_SPELLINGS = {"NOBRED": "NO BRED"}
 
 
 class RowProblem(Exception):
@@ -208,6 +210,7 @@ def plan_rows(rows: List[Dict], export_date: date, today: date) -> Plan:
     for row_no, r in animals:
         herd_id = _text(r.get("ID"))
         dc = _text(r.get("RPRO")).upper()
+        dc = _SPELLINGS.get(dc, dc)
         try:
             if herd_id in seen:
                 raise RowProblem(f"ID {herd_id} also appears on row {seen[herd_id]}")

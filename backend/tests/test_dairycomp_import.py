@@ -145,6 +145,13 @@ def test_a_cow_is_fresh_until_day_70_then_open():
     assert old.current_program is None  # the Open Cow Report, for a protocol
 
 
+def test_no_bred_is_read_without_its_space_too():
+    """Another farm's export prints NO BRED as NOBRED."""
+    cow = one(row(ID=14.0, RPRO="NOBRED", LACT=2.0, DIM=120.0))
+    assert cow.status == CowStatus.open
+    assert cow.dc_status == "NO BRED"
+
+
 def test_a_bred_cow_gets_the_insemination_her_checks_are_filed_against():
     cow = one(row(ID=14.0, RPRO="BRED", LACT=1.0, DIM=110.0, DSLH=35.0, TBRD=2.0))
     assert cow.status == CowStatus.inseminated
