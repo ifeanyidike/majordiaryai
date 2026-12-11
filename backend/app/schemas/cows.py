@@ -5,7 +5,7 @@ import datetime as dt
 from datetime import date, datetime
 from app.core.timeutils import local_today
 from app.models.models import CalfSex, CowStatus, HealthStatus
-from app.schemas.calving import CalvingOut
+from app.schemas.calving import AbortionOut, CalvingOut
 from app.schemas.checks import HeatCheckOut, PregnancyCheckOut
 from app.schemas.inseminations import InseminationOut
 from app.schemas.needling import NeedlingEnrollmentOut, NeedlingRecordOut
@@ -153,6 +153,7 @@ class CowHistory(BaseModel):
     heat_checks: List[HeatCheckOut] = []
     pregnancy_checks: List[PregnancyCheckOut] = []
     calvings: List[CalvingOut] = []
+    abortions: List[AbortionOut] = []
     needling_records: List[NeedlingRecordOut] = []
     vaccinations: List[VaccinationOut] = []
     # The protocol she is on now, with its steps, for the schedule on her page.

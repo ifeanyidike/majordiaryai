@@ -157,6 +157,11 @@ class Farm(Base):
     auto_calving: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("false"), default=False,
     )
+    # The post-calving window: a cow is not bred until this many days after
+    # calving. 60 unless the farm changes it (Josh's change requests, Dec 11).
+    breed_after_calving_days: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("60"), default=60,
+    )
     notes: Mapped[Optional[str]] = mapped_column(String)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
 
@@ -365,6 +370,12 @@ class Insemination(Base):
     technician_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"))
     attempt_number: Mapped[int] = mapped_column(Integer, default=1)
     notes: Mapped[Optional[str]] = mapped_column(String)
+    # The Record AI warnings the technician went past with Continue, for her
+    # history (Josh's change requests, Dec 11): post_calving, do_not_breed,
+    # cull, pregnant.
+    overridden_warnings: Mapped[List[str]] = mapped_column(
+        ARRAY(String), nullable=False, server_default=text("'{}'"), default=list,
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
 
     cow: Mapped["Cow"] = relationship("Cow", back_populates="inseminations", foreign_keys=[cow_id])
@@ -523,6 +534,21 @@ class CullRecord(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
 
     cow: Mapped["Cow"] = relationship("Cow", back_populates="cull_records")
+
+
+class Abortion(Base):
+    """She lost the pregnancy (Josh's change requests, Dec 11). She is Open
+    again; the breeding she lost is kept for her history."""
+    __tablename__ = "abortions"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    cow_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("cows.id", ondelete="CASCADE"), nullable=False, index=True)
+    abortion_date: Mapped[date_type] = mapped_column(Date, nullable=False)
+    insemination_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("inseminations.id", ondelete="SET NULL"))
+    technician_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
 
 
 class Notification(Base):

@@ -20,9 +20,10 @@ import { WorklistReport } from './types';
 export const HEAT_WINDOW = [19, 25] as const;
 
 /**
- * Mirrors status_engine.MIN_DAYS_POST_CALVING_TO_BREED. The server decides who
- * may be bred; the app only uses this to ask "Are you sure?" first when a cow
- * this close to calving is enrolled by hand.
+ * Mirrors status_engine.MIN_DAYS_POST_CALVING_TO_BREED: the post-calving
+ * window a farm starts with. Each farm can change its own (Josh, Dec 11). The
+ * server decides who may be bred; the app uses the farm's window to ask
+ * "Are you sure?" first.
  */
 export const MIN_DAYS_POST_CALVING_TO_BREED = 60;
 

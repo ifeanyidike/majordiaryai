@@ -40,6 +40,9 @@ class FarmCreate(BaseModel):
     # defaults are what the app did before the question existed.
     auto_dry_off: bool = True
     auto_calving: bool = False
+    # The post-calving window (Josh's change requests, Dec 11): 60 unless the
+    # farm changes it.
+    breed_after_calving_days: int = Field(default=60, ge=0, le=365)
     notes: Optional[str] = None
 
     _check_weekdays = field_validator("visit_weekdays")(_clean_weekdays)
@@ -61,6 +64,7 @@ class FarmUpdate(BaseModel):
     self_vaccinate: Optional[bool] = None
     auto_dry_off: Optional[bool] = None
     auto_calving: Optional[bool] = None
+    breed_after_calving_days: Optional[int] = Field(default=None, ge=0, le=365)
     notes: Optional[str] = None
 
     _check_weekdays = field_validator("visit_weekdays")(_clean_weekdays)
@@ -98,6 +102,7 @@ class FarmOut(BaseModel):
     self_vaccinate: bool = False
     auto_dry_off: bool = True
     auto_calving: bool = False
+    breed_after_calving_days: int = 60
     notes: Optional[str] = None
     created_at: datetime
     # computed counts (populated via JOIN)

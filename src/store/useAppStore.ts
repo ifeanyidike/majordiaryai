@@ -2,10 +2,10 @@ import { create } from 'zustand';
 import { api, ApiError, isApiConfigured, isDemoMode, errorMessage } from '@/lib/api';
 import { canTry } from '@/lib/net';
 import { randomUUID } from 'expo-crypto';
-import { daysBetween, daysSince, todayISO } from '@/lib/dates';
+import { daysBetween, daysSince, parseLocalDate, todayISO } from '@/lib/dates';
 import type { OfflineCopy } from '@/lib/offlineCopy';
 import { saveOutcome, useOutbox } from '@/lib/outbox';
-import { HEAT_WINDOW } from '@/data/reports';
+import { HEAT_WINDOW, MIN_DAYS_POST_CALVING_TO_BREED } from '@/data/reports';
 import { notificationTypeEnabled, useSettingsStore } from '@/store/useSettingsStore';
 import {
   ActiveProtocol, Bull, Cow, CowStatus, Farm, HealthStatus, HistoryEvent, StaffUser,
@@ -35,6 +35,7 @@ interface ApiFarm {
   visit_weekdays?: number[]; visit_schedule_label?: string | null;
   self_inject_needling?: boolean; self_vaccinate?: boolean;
   auto_dry_off?: boolean; auto_calving?: boolean;
+  breed_after_calving_days?: number;
   notes?: string | null;
 }
 
@@ -169,6 +170,7 @@ export interface FarmInput {
   /** Asked when the farm is created (Josh, Dec 1). */
   autoDryOff: boolean;
   autoCalving: boolean;
+  breedAfterCalvingDays: number;
   notes?: string;
 }
 
@@ -195,6 +197,7 @@ function mapFarm(f: ApiFarm): Farm {
     selfVaccinate: f.self_vaccinate ?? false,
     autoDryOff: f.auto_dry_off ?? true,
     autoCalving: f.auto_calving ?? false,
+    breedAfterCalvingDays: f.breed_after_calving_days ?? MIN_DAYS_POST_CALVING_TO_BREED,
     // The farm record carries no vet id and no activity feed. Both are
     // derived: the vet from its own farm coverage list (vetForFarm) and the
     // activities from the herd's real dates (farmUpcomingActivities). These
@@ -367,6 +370,19 @@ function mapBull(b: any): Bull {
     active: b.active, notes: b.notes ?? undefined,
   };
 }
+
+/** A day in the format the cow page shows her history dates in. */
+function dayLabel(iso: string): string {
+  return parseLocalDate(iso).toLocaleDateString('en-CA', { year: 'numeric', month: 'short', day: 'numeric' });
+}
+
+/** Record AI's warnings, as her history names them. */
+const AI_WARNING_NAMES: Record<string, string> = {
+  post_calving: 'Under post-calving window',
+  do_not_breed: 'Do Not Breed',
+  cull: 'Cull',
+  pregnant: 'Pregnant',
+};
 
 function toHistoryEvents(rows: any[] | undefined, describe: (r: any) => string): HistoryEvent[] {
   if (!Array.isArray(rows)) return [];
@@ -733,10 +749,28 @@ export const useAppStore = create<AppState>((set, get) => ({
         return name ? `${text} · by ${name}` : text;
       };
       const history = {
+        // A breeding that went past Record AI's "Are you sure?" keeps a note
+        // under it (Josh's change requests, Dec 11).
         inseminations: toHistoryEvents(h.inseminations, (r) =>
-          by(`AI — ${r.bull_name ?? 'bull n/a'}${r.semen_type ? ` (${r.semen_type})` : ''}`, r.technician_id)),
-        pregnancyChecks: toHistoryEvents(h.pregnancy_checks, (r) =>
-          by(r.result === 'pregnant' ? 'Confirmed pregnant' : 'Open', r.vet_id, r.performed_by_id)),
+          by(`AI — ${r.bull_name ?? 'bull n/a'}${r.semen_type ? ` (${r.semen_type})` : ''}`, r.technician_id))
+          .flatMap((e, i) => {
+            const went: string[] = h.inseminations[i]?.overridden_warnings ?? [];
+            if (went.length === 0) return [e];
+            const names = went.map((w) => AI_WARNING_NAMES[w] ?? w).join(', ');
+            const plural = went.length > 1 ? 'warnings' : 'warning';
+            return [e, { id: `${e.id}-overridden`, date: e.date, detail: `AI recorded – ${names} ${plural} overridden` }];
+          }),
+        // "Abortion – [date]" (Josh, Dec 11): it ended a pregnancy, so it is
+        // listed with her pregnancy checks, newest first.
+        pregnancyChecks: [
+          ...toHistoryEvents(h.pregnancy_checks, (r) =>
+            by(r.result === 'pregnant' ? 'Confirmed pregnant' : 'Open', r.vet_id, r.performed_by_id)),
+          ...((h.abortions ?? []) as any[]).map((r) => ({
+            id: `abortion-${r.id}`,
+            date: String(r.abortion_date),
+            detail: by(`Abortion – ${dayLabel(String(r.abortion_date))}`, r.technician_id),
+          })),
+        ].sort((a, b) => b.date.localeCompare(a.date)),
         // Josh's test results, Nov 5: "state any infections and dates".
         infections: toHistoryEvents(
           (h.pregnancy_checks ?? []).filter((r: any) => r.has_infection),
@@ -1191,6 +1225,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       self_vaccinate: input.selfVaccinate ?? false,
       auto_dry_off: input.autoDryOff,
       auto_calving: input.autoCalving,
+      breed_after_calving_days: input.breedAfterCalvingDays,
       notes: input.notes || null,
     };
     const saved = farmId

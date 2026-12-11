@@ -42,15 +42,54 @@ function daysPostInsemination(cow: { lastInseminationDate?: string }): number | 
   return daysSince(cow.lastInseminationDate);
 }
 
+/** Her farm's post-calving window: 60 days unless the farm changed it. */
+function useBreedAfter(cow: { id: string; farmId?: string }): number {
+  return useAppStore((s) => {
+    const farmId = cow.farmId ?? s.cows.find((c) => c.id === cow.id)?.farmId;
+    return s.farms.find((f) => f.id === farmId)?.breedAfterCalvingDays
+      ?? MIN_DAYS_POST_CALVING_TO_BREED;
+  });
+}
+
 /**
- * Her day in milk when it is under the 60 days she would normally be bred at,
- * else null. The server decides who goes on Today's Breed Report; this is only
- * for the "Are you sure?" when she is enrolled by hand this early.
+ * Her day in milk when it is under her farm's post-calving window, else null.
+ * The server decides who goes on Today's Breed Report; this is only for the
+ * "Are you sure?" when she is enrolled by hand this early.
  */
-function earlyBreedingDay(cow: { status: CowStatus; lastCalvingDate?: string }): number | null {
+function earlyBreedingDay(
+  cow: { status: CowStatus; lastCalvingDate?: string }, breedAfter: number,
+): number | null {
   if (cow.status !== 'fresh' || !cow.lastCalvingDate) return null;
   const dim = daysSince(cow.lastCalvingDate);
-  return dim < MIN_DAYS_POST_CALVING_TO_BREED ? dim : null;
+  return dim < breedAfter ? dim : null;
+}
+
+type AIWarningKey = 'post_calving' | 'do_not_breed' | 'cull' | 'pregnant';
+interface AIWarning { key: AIWarningKey; reason: string }
+
+/**
+ * What Record AI asks about before it saves (Josh's change requests, Dec 11),
+ * in his order. Mirrors status_engine.ai_warnings, which decides.
+ */
+function aiWarnings(
+  cow: RecordTarget, bredOn: string, breedAfter: number, notCarrying: boolean,
+): AIWarning[] {
+  const found: AIWarning[] = [];
+  if (cow.lastCalvingDate && cow.lastCalvingDate <= bredOn) {
+    const days = daysBetween(cow.lastCalvingDate, bredOn);
+    if (days < breedAfter) {
+      found.push({ key: 'post_calving', reason: `This cow calved ${days} days ago (under ${breedAfter} days).` });
+    }
+  }
+  if (cow.doNotBreed || cow.status === 'dnb') {
+    found.push({ key: 'do_not_breed', reason: 'This cow is marked Do Not Breed.' });
+  }
+  if (cow.status === 'cull') found.push({ key: 'cull', reason: 'This cow is marked Cull.' });
+  // A Dry cow is pregnant too. Aborted or seen in heat, she is not any more.
+  if (!notCarrying && (cow.status === 'pregnant' || cow.status === 'dry')) {
+    found.push({ key: 'pregnant', reason: 'This cow is pregnant. If she aborted, record the abortion first.' });
+  }
+  return found;
 }
 
 function useTechnicianName(): string {
@@ -82,7 +121,8 @@ type ActionKey =
   | 'cull'
   | 'dry_off'
   | 'mark_sold'
-  | 'mark_dead';
+  | 'mark_dead'
+  | 'abortion';
 
 interface ActionDef {
   key: ActionKey;
@@ -105,6 +145,7 @@ const ACTION_DEFS: Record<ActionKey, ActionDef> = {
   dry_off:          { key: 'dry_off',          label: 'Dry Off',         icon: 'moon' },
   mark_sold:        { key: 'mark_sold',        label: 'Mark Sold',       icon: 'cash', danger: true },
   mark_dead:        { key: 'mark_dead',        label: 'Mark Dead',       icon: 'close-circle', danger: true },
+  abortion:         { key: 'abortion',         label: 'Abortion',        icon: 'alert-circle' },
 };
 
 /**
@@ -134,6 +175,7 @@ const ROLE_RESTRICTED: Record<ActionKey, UserRole[]> = {
   dry_off: ['admin', 'technician', 'farm'],
   mark_sold: WORK_ROLES,
   mark_dead: WORK_ROLES,
+  abortion: WORK_ROLES,
 };
 
 interface ActionContext {
@@ -141,6 +183,10 @@ interface ActionContext {
   ownDryOff: boolean;
   /** A heat recorded for her with no signal, not sent yet. */
   heatWaiting: boolean;
+  /** An abortion recorded for her with no signal, not sent yet. */
+  abortionWaiting: boolean;
+  /** Her farm's post-calving window. */
+  breedAfter: number;
 }
 
 function getActions(cow: RecordTarget, role: UserRole, ctx: ActionContext): ActionKey[] {
@@ -151,11 +197,14 @@ function getActions(cow: RecordTarget, role: UserRole, ctx: ActionContext): Acti
   // looks as she was. Seen in heat she is to be bred that same day, so she is
   // offered what an Open cow is (Record AI first): the AI is sent after the
   // heat, in order, and the server opens her before it records the AI. Not
-  // when the server would not breed her (Do Not Breed, under 60 days in milk).
+  // when the server would not breed her (Do Not Breed, inside her farm's
+  // post-calving window).
   const bredAfterHeat = ctx.heatWaiting
     && ['inseminated', 'pregnant', 'dry'].includes(cow.status)
-    && !cow.doNotBreed && !(dim !== null && dim < 60);
-  const status = bredAfterHeat ? 'open' : cow.status;
+    && !cow.doNotBreed && !(dim !== null && dim < ctx.breedAfter);
+  // Her abortion, waiting to send, makes her Open as soon as it arrives.
+  const aborted = ctx.abortionWaiting && ['pregnant', 'dry'].includes(cow.status);
+  const status = bredAfterHeat || aborted ? 'open' : cow.status;
 
   switch (status) {
     case 'heifer':
@@ -193,6 +242,8 @@ function getActions(cow: RecordTarget, role: UserRole, ctx: ActionContext): Acti
       // Josh, Oct 2: a cow in heat is bred "no matter conditions" -- a heat
       // means the pregnancy failed, and the server opens her again.
       keys.push('calving', 'seen_heat');
+      // Not when a heat is waiting to send: it ends the pregnancy first.
+      if (!ctx.heatWaiting) keys.push('abortion');
       // A farm that records its own dry-off (Josh, Dec 1). Never a heifer:
       // one that has not calved has never been milked.
       if (status === 'pregnant' && ctx.ownDryOff
@@ -207,13 +258,19 @@ function getActions(cow: RecordTarget, role: UserRole, ctx: ActionContext): Acti
       break;
   }
 
+  // Record AI on every cow's page (Josh's change requests, Dec 11): it asks
+  // "Are you sure?" first when she is Do Not Breed, Cull, pregnant or too
+  // soon after calving. Not a calf, and not one that has left the farm.
+  if (!keys.includes('inseminate') && !['calf', 'sold', 'dead'].includes(status)) {
+    keys.push('inseminate');
+  }
   // Health can be recorded on any live animal, by any clinical role.
   if (!['cull', 'sold', 'dead'].includes(cow.status)) keys.push('health', 'cull');
-  // A cow marked Do Not Breed is not offered a protocol, the program or an
-  // AI — the API refuses all three. A heat can still be recorded: it tells you
-  // she isn't pregnant, and the app says she isn't to be bred.
+  // A cow marked Do Not Breed is not offered a protocol or the program — the
+  // API refuses both. A heat can still be recorded: it tells you she isn't
+  // pregnant, and the app says she isn't to be bred.
   return keys
-    .filter((k) => !(cow.doNotBreed && (k === 'enroll' || k === 'program' || k === 'inseminate')))
+    .filter((k) => !(cow.doNotBreed && (k === 'enroll' || k === 'program')))
     .filter((k) => ROLE_RESTRICTED[k].includes(role));
 }
 
@@ -345,7 +402,7 @@ interface FormProps {
 
 export function InseminationForm({
   cow, onCancel, onComplete, banner, bannerIcon = 'fitness', withFinalInjection = false,
-  seenInHeat = false,
+  seenInHeat = false, askFirst = false, notCarrying = false, onAborted,
 }: FormProps & {
   banner?: string;
   bannerIcon?: keyof typeof Ionicons.glyphMap;
@@ -354,6 +411,15 @@ export function InseminationForm({
   /** Just answered "In heat": she is being bred, so bleeding is not asked. */
   seenInHeat?: boolean;
   finalNeedlingRecordId?: string;
+  /** Record AI on the cow's page: asks "Are you sure?" first when she is
+   *  Do Not Breed, Cull, pregnant or too soon after calving. */
+  askFirst?: boolean;
+  /** An abortion or a heat is recorded for her, waiting to send: she is
+   *  not pregnant any more. */
+  notCarrying?: boolean;
+  /** An abortion was recorded from the "Are you sure?": she changed, so the
+   *  cow page is refreshed now, even if the AI is then not recorded. */
+  onAborted?: () => void;
 }) {
   // Bleeding replaces the insemination for a cow still in a protocol. It is
   // offered whenever she is mid-protocol — NOT only when a completable record
@@ -391,6 +457,11 @@ export function InseminationForm({
   const [semenType, setSemenType] = useState<'sexed' | 'conventional' | 'beef' | null>(null);
   const [notes, setNotes] = useState('');
   const [loading, setLoading] = useState(false);
+  const breedAfter = useBreedAfter(cow);
+  // The "Are you sure?" pop-up, and the abortion recorded from inside it.
+  const [asking, setAsking] = useState<AIWarning[] | null>(null);
+  const [recordingAbortion, setRecordingAbortion] = useState(false);
+  const [abortedHere, setAbortedHere] = useState(false);
 
   // When bleeding is recorded there is no AI, so the AI fields aren't required.
   const valid = bleeding === null
@@ -435,8 +506,16 @@ export function InseminationForm({
     }
   };
 
-  const submit = async () => {
+  const submit = async (overridden: AIWarningKey[] | null = null) => {
     if (!guardApi(toast.error)) return;
+    if (askFirst && overridden === null && !bleeding) {
+      const found = aiWarnings(cow, date, breedAfter, notCarrying || abortedHere);
+      if (found.length > 0) {
+        setAsking(found);
+        return;
+      }
+    }
+    setAsking(null);
     setLoading(true);
     try {
       // Bleeding: record the event instead of an AI. Goes to the cow-level
@@ -468,6 +547,8 @@ export function InseminationForm({
         insemination_code: inseminationCode.trim() || null,
         semen_type: semenType,
         notes: notes.trim() || null,
+        // Went past the "Are you sure?": kept in her history (Josh, Dec 11).
+        ...(overridden?.length ? { overridden } : {}),
       }, 'POST')).queued) return queuedDone(onComplete);
       toast.success(
         withFinalInjection
@@ -482,8 +563,76 @@ export function InseminationForm({
     }
   };
 
+  if (recordingAbortion) {
+    return (
+      <AbortionForm
+        cow={cow}
+        onCancel={() => setRecordingAbortion(false)}
+        onComplete={() => {
+          setRecordingAbortion(false);
+          setAbortedHere(true);
+          setAsking(null);
+          onAborted?.();
+        }}
+        thenAI
+      />
+    );
+  }
+
+  if (asking) {
+    return (
+      <>
+        <View style={styles.combinedBanner}>
+          <Ionicons name="alert-circle" size={18} color={colors.warning} />
+          <View style={styles.flex1}>
+            {asking.map((w) => (
+              <Text key={w.key} variant="caption" color={colors.text}>{w.reason}</Text>
+            ))}
+          </View>
+        </View>
+        <Text variant="subheading" style={styles.fieldHint}>
+          Are you sure you want to go forward?
+        </Text>
+        {asking.some((w) => w.key === 'pregnant') ? (
+          <Button
+            variant="secondary"
+            label="Record Abortion"
+            icon="alert-circle"
+            onPress={() => setRecordingAbortion(true)}
+            style={styles.fieldGap}
+          />
+        ) : null}
+        <View style={styles.modalActions}>
+          <Button
+            compact
+            variant="secondary"
+            label="Cancel"
+            onPress={() => setAsking(null)}
+            style={styles.flex1}
+          />
+          <Button
+            compact
+            label="Continue"
+            icon="flask"
+            onPress={() => submit(asking.map((w) => w.key))}
+            loading={loading}
+            style={styles.flex1}
+          />
+        </View>
+      </>
+    );
+  }
+
   return (
     <>
+      {abortedHere ? (
+        <View style={styles.combinedBanner}>
+          <Ionicons name="checkmark-circle" size={18} color={colors.primary} />
+          <Text variant="caption" color={colors.text} style={styles.flex1}>
+            Abortion recorded. Record her AI below.
+          </Text>
+        </View>
+      ) : null}
       {banner ? (
         <View style={styles.combinedBanner}>
           <Ionicons name={bannerIcon} size={18} color={colors.primary} />
@@ -600,7 +749,7 @@ export function InseminationForm({
         onCancel={onCancel}
         submitLabel={bleeding ? 'Record Bleeding' : 'Record AI'}
         submitIcon={bleeding ? 'water' : 'flask'}
-        onSubmit={submit}
+        onSubmit={() => submit()}
         loading={loading}
         disabled={!valid}
       />
@@ -853,6 +1002,74 @@ export function DryOffForm({ cow, onCancel, onComplete }: FormProps) {
 }
 
 /**
+ * An abortion (Josh's change requests, Dec 11): on a pregnant cow, the date
+ * it happened. Kept in her history as "Abortion – [date]"; she becomes Open,
+ * leaves the pregnant lists and goes back to the Open Cow Report. One marked
+ * Do Not Breed goes to that list, as she does whenever she would be Open.
+ */
+export function AbortionForm({ cow, onCancel, onComplete, thenAI = false }: FormProps & {
+  /** Recorded from Record AI's "Are you sure?": her AI is recorded next. */
+  thenAI?: boolean;
+}) {
+  const toast = useToast();
+  const [abortedOn, setAbortedOn] = useState(todayISO());
+  const [loading, setLoading] = useState(false);
+  const dateValid = isValidPastOrTodayDate(abortedOn);
+  const tooEarly = dateValid && !!cow.lastInseminationDate && abortedOn < cow.lastInseminationDate;
+
+  const submit = async () => {
+    if (!guardApi(toast.error)) return;
+    setLoading(true);
+    try {
+      const sent = await record(cow, 'Abortion', `/cows/${cow.id}/abortion`, { abortion_date: abortedOn });
+      if (sent.queued) return queuedDone(onComplete);
+      toast.show(
+        `Abortion recorded — ${cow.label} is now ${cow.doNotBreed ? 'Do Not Breed' : 'Open'}`,
+        'alert-circle', 'success',
+      );
+      onComplete();
+    } catch (e: any) {
+      toast.error(errorMessage(e, 'Could not record the abortion'));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <>
+      <Text variant="caption" color={colors.textSecondary} style={{ marginBottom: spacing.md }}>
+        {cow.doNotBreed
+          ? 'She is marked Do Not Breed, so she goes to the Do Not Breed list.'
+          : 'She becomes Open and goes back to the Open Cow Report.'}
+        {thenAI ? ' Then her AI is recorded.' : ''}
+      </Text>
+      <FormLabel>Abortion date</FormLabel>
+      <FormInput
+        value={abortedOn}
+        onChangeText={setAbortedOn}
+        placeholder="YYYY-MM-DD"
+        keyboardType="numbers-and-punctuation"
+        error={abortedOn.length > 0 && (!dateValid || tooEarly)}
+      />
+      {abortedOn.length > 0 && (!dateValid || tooEarly) && (
+        <Text variant="caption" color={colors.danger} style={styles.fieldError}>
+          {tooEarly ? 'Before her last insemination' : 'Use YYYY-MM-DD, today or earlier'}
+        </Text>
+      )}
+      <TechnicianRow />
+      <FormActions
+        onCancel={onCancel}
+        submitLabel="Record Abortion"
+        submitIcon="alert-circle"
+        onSubmit={submit}
+        loading={loading}
+        disabled={!dateValid || tooEarly}
+      />
+    </>
+  );
+}
+
+/**
  * A heat seen outside a scheduled check — an open cow, one mid-protocol, a
  * fresh cow, a heifer, or an inseminated cow past her Heat Report days.
  * Josh, Oct 4: Today's Breed Report takes "any cow marked Heat Detected:
@@ -861,6 +1078,7 @@ export function DryOffForm({ cow, onCancel, onComplete }: FormProps) {
  */
 export function SeenInHeatForm({ cow, onCancel, onComplete }: FormProps) {
   const toast = useToast();
+  const breedAfter = useBreedAfter(cow);
   const [seenOn, setSeenOn] = useState(todayISO());
   const [notes, setNotes] = useState('');
   const [loading, setLoading] = useState(false);
@@ -902,7 +1120,7 @@ export function SeenInHeatForm({ cow, onCancel, onComplete }: FormProps) {
     <>
       <Text variant="caption" color={colors.textSecondary} style={{ marginBottom: spacing.md }}>
         Seen today, she goes onto Today's Breed Report and is bred today — unless she is under
-        60 days post calving, under 13 months, a cull, or on the Do Not Breed list. Not bred
+        {` ${breedAfter} `}days post calving, under 13 months, a cull, or on the Do Not Breed list. Not bred
         today, she goes to the Open Cow Report tomorrow.
         {cow.status === 'pregnant' || cow.status === 'dry'
           ? ' A heat means she is not pregnant: her due and dry dates are cleared.'
@@ -1485,7 +1703,8 @@ export function VaccinationForm({ cow, onCancel, onComplete }: FormProps) {
  */
 export function ProgramForm({ cow, onCancel, onComplete }: FormProps) {
   const toast = useToast();
-  const earlyDay = earlyBreedingDay(cow);
+  const breedAfter = useBreedAfter(cow);
+  const earlyDay = earlyBreedingDay(cow, breedAfter);
   const [sureEarly, setSureEarly] = useState<boolean | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -1510,7 +1729,7 @@ export function ProgramForm({ cow, onCancel, onComplete }: FormProps) {
       </Text>
       {earlyDay !== null ? (
         <YesNoField
-          label={`Day ${earlyDay} post calving, under ${MIN_DAYS_POST_CALVING_TO_BREED} days. Are you sure?`}
+          label={`Day ${earlyDay} post calving, under ${breedAfter} days. Are you sure?`}
           value={sureEarly}
           onChange={setSureEarly}
         />
@@ -1539,7 +1758,8 @@ export function EnrollForm({ cow, onCancel, onComplete }: FormProps) {
   const [startDate, setStartDate] = useState(() => nextStartDay(todayISO()));
   const [loading, setLoading] = useState(false);
   const [savingHealth, setSavingHealth] = useState(false);
-  const earlyDay = earlyBreedingDay(cow);
+  const breedAfter = useBreedAfter(cow);
+  const earlyDay = earlyBreedingDay(cow, breedAfter);
   const [sureEarly, setSureEarly] = useState<boolean | null>(null);
 
   const steps = useMemo(() => (protocol ? protocolByValue(protocol)?.steps ?? [] : []), [protocol]);
@@ -1695,7 +1915,7 @@ export function EnrollForm({ cow, onCancel, onComplete }: FormProps) {
       )}
       {earlyDay !== null ? (
         <YesNoField
-          label={`Day ${earlyDay} post calving, under ${MIN_DAYS_POST_CALVING_TO_BREED} days. Are you sure?`}
+          label={`Day ${earlyDay} post calving, under ${breedAfter} days. Are you sure?`}
           value={sureEarly}
           onChange={setSureEarly}
         />
@@ -1885,7 +2105,12 @@ export function CowActionsSheet({ cow, onRefresh, openAction }: Props) {
   });
   const heatWaiting = useOutbox((s) => s.items.some(
     (i) => i.cowId === cow.id && !i.failed && i.path === '/checks/heat'));
-  const actions = role ? getActions(cow, role, { ownDryOff, heatWaiting }) : [];
+  const abortionWaiting = useOutbox((s) => s.items.some(
+    (i) => i.cowId === cow.id && !i.failed && i.path === `/cows/${cow.id}/abortion`));
+  const breedAfter = useBreedAfter(cow);
+  const actions = role
+    ? getActions(cow, role, { ownDryOff, heatWaiting, abortionWaiting, breedAfter })
+    : [];
   const opened = useRef(false);
   useEffect(() => {
     if (opened.current || !openAction) return;
@@ -1911,24 +2136,29 @@ export function CowActionsSheet({ cow, onRefresh, openAction }: Props) {
     dry_off:         'Record Dry-off',
     mark_sold:       'Mark as Sold',
     mark_dead:       'Mark as Dead',
+    abortion:        'Record Abortion',
   };
 
   const dismiss = () => setActiveAction(null);
+  // Every event recorded here can move her between reports -- a heat puts
+  // her on Today's Breed Report "immediately" (Josh, Oct 4). Only the cow
+  // was refetched, so the To-Do and report screens kept showing the day's
+  // first copy of the work list until a pull-to-refresh.
+  const refresh = () => {
+    onRefresh();
+    useAppStore.getState().fetchWorklist();
+  };
   const complete = () => {
     setActiveAction(null);
-    onRefresh();
-    // Every event recorded here can move her between reports -- a heat puts
-    // her on Today's Breed Report "immediately" (Josh, Oct 4). Only the cow
-    // was refetched, so the To-Do and report screens kept showing the day's
-    // first copy of the work list until a pull-to-refresh.
-    useAppStore.getState().fetchWorklist();
+    refresh();
   };
 
   const formProps = { cow, onCancel: dismiss, onComplete: complete };
 
   const renderForm = () => {
     switch (activeAction) {
-      case 'inseminate':      return <InseminationForm {...formProps} />;
+      case 'inseminate':      return <InseminationForm {...formProps} askFirst notCarrying={abortionWaiting || heatWaiting} onAborted={refresh} />;
+      case 'abortion':        return <AbortionForm {...formProps} />;
       case 'heat_check':      return <HeatCheckForm {...formProps} />;
       case 'seen_heat':       return <SeenInHeatForm {...formProps} />;
       case 'pregnancy_check': return <PregnancyCheckForm {...formProps} />;

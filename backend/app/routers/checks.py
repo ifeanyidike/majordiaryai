@@ -93,7 +93,9 @@ async def record_heat_check(
     out.not_bred_because = not_bred_because
     # Today's Breed Report only takes a heat seen today.
     out.can_overrule = (not_bred_because is not None and body.check_date == local_today()
-                        and status_engine.can_overrule(cow, body.check_date))
+                        and status_engine.can_overrule(
+                            cow, body.check_date,
+                            await status_engine.breed_after_calving_days(db, cow.farm_id)))
     return out
 
 
@@ -119,7 +121,8 @@ async def overrule_heat_check(
     today = local_today()
     if check.check_date != today or not (check.heat_detected or check.bleeding_event):
         raise HTTPException(status_code=409, detail="Only a heat seen today can go on Today's Breed Report")
-    if not status_engine.can_overrule(cow, today):
+    if not status_engine.can_overrule(
+            cow, today, await status_engine.breed_after_calving_days(db, cow.farm_id)):
         raise HTTPException(status_code=409, detail="This cow cannot be put on Today's Breed Report")
 
     # Once: a second tap must not tell the farm twice.

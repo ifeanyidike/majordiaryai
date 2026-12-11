@@ -1,8 +1,11 @@
 from pydantic import BaseModel, ConfigDict, model_validator
-from typing import Optional
+from typing import List, Literal, Optional
 from uuid import UUID
 from datetime import date, datetime
 from app.models.models import SemenType
+
+
+AIWarning = Literal["post_calving", "do_not_breed", "cull", "pregnant"]
 
 
 class InseminationCreate(BaseModel):
@@ -29,6 +32,10 @@ class InseminationCreate(BaseModel):
     insemination_code: Optional[str] = None
     semen_type: SemenType
     notes: Optional[str] = None
+    # Record AI's "Are you sure you want to go forward?" (Josh's change
+    # requests, Dec 11): the warnings the technician saw and went past with
+    # Continue. Without them a Do Not Breed, Cull or pregnant cow is refused.
+    overridden: List[AIWarning] = []
 
     @model_validator(mode="after")
     def _requires_a_sire(self) -> "InseminationCreate":
@@ -50,4 +57,5 @@ class InseminationOut(BaseModel):
     technician_id: Optional[UUID] = None
     attempt_number: int
     notes: Optional[str] = None
+    overridden_warnings: List[str] = []
     created_at: datetime

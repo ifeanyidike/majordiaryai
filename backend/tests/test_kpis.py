@@ -199,14 +199,14 @@ def test_calving_after_a_pregnancy_resets_her_to_open_then_vwp():
 
 def test_a_culled_cow_leaves_the_pool_from_her_cull_date():
     h = Herd()
-    c = h.cow(calved_days_ago=300)
+    c = h.cow(status="cull", calved_days_ago=300)
     h.cull(c, CONFIRMED_CYCLE_START + 1)    # gone the day before the cycle
     assert _eligible_in_confirmed_cycle(h) == 0
 
 
 def test_a_cow_culled_during_the_cycle_still_counts_at_its_start():
     h = Herd()
-    c = h.cow(calved_days_ago=300)
+    c = h.cow(status="cull", calved_days_ago=300)
     h.cull(c, CONFIRMED_CYCLE_START - 5)
     assert _eligible_in_confirmed_cycle(h) == 1
 
@@ -375,6 +375,33 @@ def test_cull_rate_is_culls_over_herd_present_this_year():
     k = h.kpis()
     assert k["outcomes"]["cull_rate"]["value"] == 30.0     # 3 / (7 + 3)
     assert k["outcomes"]["culls"] == 3
+
+
+def test_a_cull_the_farm_went_back_on_is_not_a_cull():
+    """Marked Cull, then bred past Record AI's "Are you sure?" (Josh's change
+    requests, Dec 11): she is still in the herd and still being bred."""
+    h = Herd()
+    for _ in range(9):
+        h.cow(status="open")
+    bred = h.cow(status="inseminated", calved_days_ago=300)
+    h.cull(bred, CONFIRMED_CYCLE_START + 1)
+    k = h.kpis()
+    assert k["outcomes"]["culls"] == 0
+    assert k["outcomes"]["cull_rate"]["value"] == 0.0
+    assert _eligible_in_confirmed_cycle(h) == 1
+
+
+def test_a_cow_culled_twice_is_one_cull():
+    """Culled, bred after Continue, then culled again: one cow left the herd."""
+    h = Herd()
+    for _ in range(9):
+        h.cow(status="open")
+    c = h.cow(status="cull")
+    h.cull(c, 200)
+    h.cull(c, 50)
+    k = h.kpis()
+    assert k["outcomes"]["culls"] == 1
+    assert k["outcomes"]["cull_rate"]["value"] == 10.0     # 1 / (9 + 1)
 
 
 def test_overdue_pregnancy_checks_count_cows_past_the_warning_day_without_a_result():

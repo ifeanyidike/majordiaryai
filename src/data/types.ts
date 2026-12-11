@@ -112,6 +112,9 @@ export interface Farm {
   /** The app makes her Fresh at day 283 (true), or the farm records its own
    *  calvings (false). */
   autoCalving?: boolean;
+  /** The post-calving window: no breeding until this many days after
+   *  calving. 60 unless the farm changes it (Josh, Dec 11). */
+  breedAfterCalvingDays?: number;
   /** Display label for the schedule, e.g. "Mon–Sat". */
   visitScheduleLabel?: string;
   vetId: string;

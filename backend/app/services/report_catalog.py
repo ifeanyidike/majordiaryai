@@ -155,6 +155,8 @@ class WorklistContext:
     farmer_injections: Dict[str, dict] = field(default_factory=dict)
     # This farm gives the post-calving vaccine itself (farms.self_vaccinate).
     farm_self_vaccinate: bool = False
+    # This farm's post-calving window (farms.breed_after_calving_days).
+    farm_breed_after_calving_days: int = 60
     # cow_id -> {"detected_on": date, "overruled": bool} for a heat seen TODAY.
     # Today's Breed Report is built from these
     # (worklist_builder._heat_events_by_cow).
@@ -213,7 +215,8 @@ def _breeding_today(ctx: WorklistContext, cow: Cow) -> bool:
     # Bred since the heat was seen: done, she leaves the report.
     if cow.last_insemination_date and cow.last_insemination_date >= heat["detected_on"]:
         return False
-    return breeding_exclusion(cow, ctx.today, overruled=heat.get("overruled", False)) is None
+    return breeding_exclusion(cow, ctx.today, overruled=heat.get("overruled", False),
+                              wait_days=ctx.farm_breed_after_calving_days) is None
 
 
 def _breed_today(ctx: WorklistContext) -> List[ReportRow]:
@@ -232,7 +235,7 @@ def _breed_today(ctx: WorklistContext) -> List[ReportRow]:
             cow=cow,
             action="Seen in heat today — inseminate her today",
             # One short line on a phone, so the farmer's decision goes first.
-            detail=("Under 60 days · farmer wants her bred"
+            detail=(f"Under {ctx.farm_breed_after_calving_days} days · farmer wants her bred"
                     if ctx.heat_events[str(cow.id)].get("overruled")
                     else "Heat detected today · Open tomorrow if not bred"),
             record_kind="insemination",

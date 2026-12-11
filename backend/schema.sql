@@ -10,6 +10,7 @@
 -- PostgreSQL database dump
 --
 
+\restrict nDuQIBYBzwi5tiRwTmg0w6C7rUUYraKiqCJJe02ZbReZl0s660eUEEevjbHnzpD
 
 -- Dumped from database version 16.13 (Postgres.app)
 -- Dumped by pg_dump version 17.6 (Homebrew)
@@ -207,6 +208,20 @@ SET default_tablespace = '';
 SET default_table_access_method = heap;
 
 --
+-- Name: abortions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.abortions (
+    id uuid NOT NULL,
+    cow_id uuid NOT NULL,
+    abortion_date date NOT NULL,
+    insemination_id uuid,
+    technician_id uuid,
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
 -- Name: alembic_version; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -341,6 +356,8 @@ CREATE TABLE public.farms (
     self_vaccinate boolean DEFAULT false NOT NULL,
     auto_dry_off boolean DEFAULT true NOT NULL,
     auto_calving boolean DEFAULT false NOT NULL,
+    breed_after_calving_days integer DEFAULT 60 NOT NULL,
+    CONSTRAINT ck_farms_breed_after_calving_days CHECK (((breed_after_calving_days >= 0) AND (breed_after_calving_days <= 365))),
     CONSTRAINT ck_farms_herd_size_non_negative CHECK ((herd_size >= 0)),
     CONSTRAINT ck_farms_visit_weekdays_valid CHECK ((((cardinality(visit_weekdays) >= 1) AND (cardinality(visit_weekdays) <= 7)) AND (visit_weekdays <@ '{0,1,2,3,4,5,6}'::smallint[])))
 );
@@ -395,7 +412,8 @@ CREATE TABLE public.inseminations (
     created_at timestamp with time zone DEFAULT now(),
     inseminated_at timestamp with time zone,
     bull_id uuid,
-    insemination_code character varying
+    insemination_code character varying,
+    overridden_warnings character varying[] DEFAULT '{}'::character varying[] NOT NULL
 );
 
 
@@ -585,6 +603,14 @@ CREATE TABLE public.vets (
     email text,
     created_at timestamp with time zone DEFAULT now()
 );
+
+
+--
+-- Name: abortions abortions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.abortions
+    ADD CONSTRAINT abortions_pkey PRIMARY KEY (id);
 
 
 --
@@ -970,6 +996,13 @@ CREATE INDEX idx_vaccination_records_scheduled_date ON public.vaccination_record
 
 
 --
+-- Name: ix_abortions_cow_id; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_abortions_cow_id ON public.abortions USING btree (cow_id);
+
+
+--
 -- Name: ix_bulls_farm_active; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -1037,6 +1070,30 @@ CREATE INDEX ix_push_tokens_user_id ON public.push_tokens USING btree (user_id);
 --
 
 CREATE INDEX ix_users_pending ON public.users USING btree (is_active) WHERE (is_active = false);
+
+
+--
+-- Name: abortions abortions_cow_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.abortions
+    ADD CONSTRAINT abortions_cow_id_fkey FOREIGN KEY (cow_id) REFERENCES public.cows(id) ON DELETE CASCADE;
+
+
+--
+-- Name: abortions abortions_insemination_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.abortions
+    ADD CONSTRAINT abortions_insemination_id_fkey FOREIGN KEY (insemination_id) REFERENCES public.inseminations(id) ON DELETE SET NULL;
+
+
+--
+-- Name: abortions abortions_technician_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.abortions
+    ADD CONSTRAINT abortions_technician_id_fkey FOREIGN KEY (technician_id) REFERENCES public.users(id);
 
 
 --
@@ -1400,6 +1457,26 @@ ALTER TABLE ONLY public.vets
 
 
 --
+-- Name: abortions; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.abortions ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: abortions abortions_read; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY abortions_read ON public.abortions FOR SELECT USING ((public.get_my_role() = ANY (ARRAY['admin'::public.user_role, 'technician'::public.user_role, 'farm'::public.user_role])));
+
+
+--
+-- Name: abortions abortions_write; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY abortions_write ON public.abortions USING ((public.get_my_role() = ANY (ARRAY['admin'::public.user_role, 'technician'::public.user_role])));
+
+
+--
 -- Name: bulls; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
@@ -1758,4 +1835,5 @@ CREATE POLICY vets_read ON public.vets FOR SELECT USING ((public.get_my_role() =
 -- PostgreSQL database dump complete
 --
 
+\unrestrict nDuQIBYBzwi5tiRwTmg0w6C7rUUYraKiqCJJe02ZbReZl0s660eUEEevjbHnzpD
 

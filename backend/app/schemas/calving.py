@@ -1,4 +1,4 @@
-from pydantic import BaseModel, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 from typing import Optional
 from uuid import UUID
 from datetime import date, datetime
@@ -46,4 +46,20 @@ class CalvingOut(BaseModel):
     calf_id: Optional[UUID] = None
     technician_id: Optional[UUID] = None
     notes: Optional[str] = None
+    created_at: datetime
+
+
+class AbortionCreate(BaseModel):
+    """She lost the pregnancy (Josh's change requests, Dec 11)."""
+    model_config = ConfigDict(extra="forbid")
+
+    abortion_date: date
+
+
+class AbortionOut(BaseModel):
+    id: UUID
+    cow_id: UUID
+    abortion_date: date
+    insemination_id: Optional[UUID] = None
+    technician_id: Optional[UUID] = None
     created_at: datetime

@@ -357,6 +357,7 @@ async def build_worklist(
             vaccinations=vaccinations,
             post_calving=post_calving, farmer_injections=farmer_injections,
             heat_events=heat_events, farm_self_vaccinate=farm.self_vaccinate,
+            farm_breed_after_calving_days=farm.breed_after_calving_days,
             culls=culls,
         )
         reports = build_reports(ctx)

@@ -226,8 +226,13 @@ class _Herd:
             self.calvings_by_cow[c.cow_id].append(c)
         self.calvings = sorted(calvings, key=lambda c: c.calving_date)
 
+        # A cull the farm went back on: marked Cull, then bred past Record AI's
+        # "Are you sure?" (Josh's change requests, Dec 11). She is still in the
+        # herd, so her cull record says nothing about her leaving it.
+        present = {c.id for c in r.cows if c.status not in TERMINAL}
+        culls = [c for c in r.culls if c.cow_id not in present]
         self.cull_date: Dict[uuid.UUID, date] = {}
-        for c in r.culls:
+        for c in culls:
             d = self.cull_date.get(c.cow_id)
             self.cull_date[c.cow_id] = c.cull_date if d is None else min(d, c.cull_date)
         # Left the herd with no dated record — any terminal status without a
@@ -239,7 +244,7 @@ class _Herd:
             c.id for c in self.cows if c.status in TERMINAL and c.id not in self.cull_date
         }
         self.cow_by_id = {c.id: c for c in self.cows}
-        self.culls = r.culls
+        self.culls = culls
         self.needling = r.needling
         self.enrollments = r.enrollments
         self.heat_by_ai: Dict[uuid.UUID, int] = defaultdict(int)
@@ -484,7 +489,8 @@ def compute_kpis(records: HerdRecords, today: date) -> dict:
     conv = by_semen.get("conventional", {"female": 0, "total": 0})
 
     active_now = sum(1 for c in h.cows if c.status not in TERMINAL)
-    period_culls = [c for c in h.culls if p_start <= c.cull_date <= p_end]
+    # Cows, not records: one culled, bred, then culled again is one cull.
+    period_culls = {c.cow_id for c in h.culls if p_start <= c.cull_date <= p_end}
 
     overdue = 0
     for c in h.cows:

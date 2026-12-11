@@ -20,6 +20,7 @@ import { colors, radius, spacing } from '@/theme';
 import { FarmInput, farmById, useAppStore } from '@/store/useAppStore';
 import { useAuthStore } from '@/store/useAuthStore';
 import { errorMessage } from '@/lib/api';
+import { MIN_DAYS_POST_CALVING_TO_BREED } from '@/data/reports';
 
 /**
  * Add / edit a farm — the Farm Module from the requirements doc (name, owner,
@@ -68,6 +69,9 @@ export default function FarmEditScreen() {
   // picked until it is answered, and a new farm cannot be saved without both.
   const [autoDryOff, setAutoDryOff] = useState<boolean | null>(null);
   const [autoCalving, setAutoCalving] = useState<boolean | null>(null);
+  // The post-calving window (Josh's change requests, Dec 11): 60 unless the
+  // farm changes it.
+  const [breedAfter, setBreedAfter] = useState(String(MIN_DAYS_POST_CALVING_TO_BREED));
   const [notes, setNotes] = useState('');
   const [saving, setSaving] = useState(false);
   const [touched, setTouched] = useState(false);
@@ -94,6 +98,7 @@ export default function FarmEditScreen() {
     setSelfVaccinate(existing.selfVaccinate ?? false);
     setAutoDryOff(existing.autoDryOff ?? true);
     setAutoCalving(existing.autoCalving ?? false);
+    setBreedAfter(String(existing.breedAfterCalvingDays ?? MIN_DAYS_POST_CALVING_TO_BREED));
     setNotes(existing.notes?.[0] ?? '');
   }, [existing?.id]);
 
@@ -105,8 +110,11 @@ export default function FarmEditScreen() {
     if (herdSize.trim() && !/^\d+$/.test(herdSize.trim())) e.herdSize = 'Numbers only';
     if (weekdays.length === 0) e.weekdays = 'Pick at least one visit day';
     if (autoDryOff === null || autoCalving === null) e.cycle = 'Answer both questions';
+    if (!/^\d+$/.test(breedAfter.trim()) || Number(breedAfter.trim()) > 365) {
+      e.breedAfter = 'A number of days, 0 to 365';
+    }
     return e;
-  }, [name, owner, email, herdSize, weekdays, autoDryOff, autoCalving]);
+  }, [name, owner, email, herdSize, weekdays, autoDryOff, autoCalving, breedAfter]);
 
   const valid = Object.keys(errors).length === 0;
 
@@ -163,6 +171,7 @@ export default function FarmEditScreen() {
         selfVaccinate: selfVaccinate,
         autoDryOff: autoDryOff ?? true,
         autoCalving: autoCalving ?? false,
+        breedAfterCalvingDays: Number(breedAfter.trim()),
         notes: notes.trim(),
       };
       const savedId = await saveFarm(input, id);
@@ -333,6 +342,14 @@ export default function FarmEditScreen() {
         {err('cycle') ? (
           <Text variant="caption" color={colors.danger} style={styles.blurb}>{errors.cycle}</Text>
         ) : null}
+        <FormRow
+          label="Post-calving window (days)"
+          value={breedAfter}
+          onChangeText={setBreedAfter}
+          keyboardType="numeric"
+          hint="Sooner after calving, a cow stays off Today's Breed Report and Record AI asks first."
+          error={err('breedAfter')}
+        />
 
         <SectionHeader title="Assigned Technician" />
         {technicians.length === 0 ? (

@@ -33,6 +33,7 @@ ACTIVE_STATUSES = (CowStatus.calf, CowStatus.heifer, CowStatus.fresh, CowStatus.
 _NON_NULLABLE_FIELDS = {
     "name", "owner_name", "herd_size", "visit_weekdays",
     "self_inject_needling", "self_vaccinate", "auto_dry_off", "auto_calving",
+    "breed_after_calving_days",
 }
 
 

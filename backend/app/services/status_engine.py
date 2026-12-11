@@ -26,7 +26,7 @@ endpoints and POST /admin/run-transitions — never as a GET side effect.
 
 import uuid
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Iterable, Optional
+from typing import Iterable, List, Optional
 
 from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -54,6 +54,8 @@ DRY_OFF_DAY = 223            # days after insemination
 HEAT_WINDOW = (19, 25)
 # Josh, Oct 2/4: a cow seen in heat is bred that day, unless one of these
 # holds. A heat on an excluded cow is still recorded; it just isn't bred.
+# The default post-calving window; each farm can change its own
+# (Farm.breed_after_calving_days, Josh's change requests, Dec 11).
 MIN_DAYS_POST_CALVING_TO_BREED = 60
 MIN_AGE_DAYS_TO_BREED = 395  # 13 months -- the same day heifers become breedable
 FRESH_TO_OPEN_DAY = 70       # days after calving
@@ -221,6 +223,12 @@ def dry_date_for(cow: Cow, insemination_date: date, auto_dry_off: bool = True) -
 async def farm_dries_off_automatically(db: AsyncSession, farm_id: uuid.UUID) -> bool:
     farm = await db.get(Farm, farm_id)
     return farm is None or farm.auto_dry_off
+
+
+async def breed_after_calving_days(db: AsyncSession, farm_id: uuid.UUID) -> int:
+    """The farm's post-calving window: no breeding until this many days."""
+    farm = await db.get(Farm, farm_id)
+    return MIN_DAYS_POST_CALVING_TO_BREED if farm is None else farm.breed_after_calving_days
 
 
 async def apply_dry_off_choice(db: AsyncSession, farm: Farm) -> None:
@@ -396,7 +404,8 @@ def open_message(cow: Cow, how: str) -> str:
     return f"{cow.label} {how} — select a needling protocol."
 
 
-def breeding_exclusion(cow: Cow, today: date, overruled: bool = False) -> Optional[str]:
+def breeding_exclusion(cow: Cow, today: date, overruled: bool = False, *,
+                       wait_days: int) -> Optional[str]:
     """Why a cow seen in heat must NOT be bred, or None if she must be.
 
     Josh, Oct 4 -- she does not go on Today's Breed Report if she is: under 60
@@ -407,6 +416,8 @@ def breeding_exclusion(cow: Cow, today: date, overruled: bool = False) -> Option
 
     overruled: the farmer wants her bred anyway. That sets aside the 60-day
     rule and only that one (test results, Nov 5; see can_overrule).
+    wait_days: her farm's post-calving window, 60 unless it changed it. Asked
+    for every time, so no caller falls back to 60 for a farm that changed it.
     """
     if cow.status in (CowStatus.cull, CowStatus.sold, CowStatus.dead):
         return "she is a cull" if cow.status == CowStatus.cull else f"she is {cow.status.value}"
@@ -418,19 +429,61 @@ def breeding_exclusion(cow: Cow, today: date, overruled: bool = False) -> Option
     if cow.date_of_birth and (today - cow.date_of_birth).days < MIN_AGE_DAYS_TO_BREED:
         return "she is under 13 months old"
     if not overruled and cow.last_calving_date and \
-            (today - cow.last_calving_date).days < MIN_DAYS_POST_CALVING_TO_BREED:
-        return f"she is under {MIN_DAYS_POST_CALVING_TO_BREED} days post calving"
+            (today - cow.last_calving_date).days < wait_days:
+        return f"she is under {wait_days} days post calving"
     return None
 
 
-def can_overrule(cow: Cow, today: date) -> bool:
+def can_overrule(cow: Cow, today: date, wait_days: int) -> bool:
     """Is the 60-day rule the one thing keeping her off Today's Breed Report?
 
     Test results, Nov 5: the farmer may overrule it, after an "Are you sure?".
     Cull, Do Not Breed and the age limit are not his to overrule here.
     """
-    return breeding_exclusion(cow, today) is not None \
-        and breeding_exclusion(cow, today, overruled=True) is None
+    return breeding_exclusion(cow, today, wait_days=wait_days) is not None \
+        and breeding_exclusion(cow, today, overruled=True, wait_days=wait_days) is None
+
+
+# Record AI's checks (Josh's change requests, Dec 11). Continue goes past any
+# of them. Without it Do Not Breed, Cull and pregnant are refused, as they
+# always were; the post-calving one was never refused, and still is not.
+# A Dry cow is pregnant too: dried off before her calf.
+_PREGNANT_STATUSES = {CowStatus.pregnant, CowStatus.dry}
+# Statuses never bred before, each bred now past its own warning.
+AI_WARNING_FOR_STATUS = {
+    CowStatus.dnb: "do_not_breed", CowStatus.cull: "cull",
+    CowStatus.pregnant: "pregnant", CowStatus.dry: "pregnant",
+}
+
+
+def ai_warnings(cow: Cow, bred_on: date, wait_days: int) -> List[str]:
+    """The warnings Record AI asks about for her, in Josh's order. The app
+    shows them in his words (aiWarnings in CowActionsSheet.tsx); here they
+    decide what Continue may go past."""
+    found = []
+    if cow.last_calving_date is not None and \
+            0 <= (bred_on - cow.last_calving_date).days < wait_days:
+        found.append("post_calving")
+    if cow.do_not_breed or cow.status == CowStatus.dnb:
+        found.append("do_not_breed")
+    if cow.status == CowStatus.cull:
+        found.append("cull")
+    if cow.status in _PREGNANT_STATUSES:
+        found.append("pregnant")
+    return found
+
+
+def can_record_abortion(cow: Cow) -> bool:
+    return cow.status in _PREGNANT_STATUSES
+
+
+async def on_abortion(cow: Cow, db: AsyncSession) -> None:
+    """She lost the pregnancy (Josh's change requests, Dec 11): Open again,
+    off the pregnant lists and back on the Open Cow Report, the same as a
+    pregnancy check that finds her open."""
+    cow.status = open_or_dnb(cow)
+    cow.current_program = None
+    _clear_reproductive_fields(cow)
 
 
 def announce_breed_today(cow: Cow, db: AsyncSession) -> None:
@@ -490,7 +543,8 @@ async def on_heat_detected(cow: Cow, db: AsyncSession, detected_on: date) -> Opt
     elif cow.status == CowStatus.needling:
         await _answer_heat_check(cow, detected_on, db)
 
-    reason = breeding_exclusion(cow, detected_on)
+    reason = breeding_exclusion(cow, detected_on,
+                                wait_days=await breed_after_calving_days(db, cow.farm_id))
     if reason is None and detected_on == local_today():
         announce_breed_today(cow, db)
     elif reason is None and was_inseminated:

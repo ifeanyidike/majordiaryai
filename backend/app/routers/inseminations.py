@@ -39,20 +39,30 @@ async def record_insemination(
     db: AsyncSession = Depends(get_db),
 ):
     cow = await get_cow_scoped(db, current_user, body.cow_id, for_update=True)
+    insemination_date = to_local_date(body.date)
+
+    # Record AI asks "Are you sure you want to go forward?" for these (Josh's
+    # change requests, Dec 11), and Continue sends the ones the technician
+    # went past. Without that a Do Not Breed, Cull or pregnant cow is refused,
+    # as before.
+    warnings = status_engine.ai_warnings(
+        cow, insemination_date, await status_engine.breed_after_calving_days(db, cow.farm_id))
+    went_past = set(body.overridden)
 
     # The list exists to stop exactly this (Josh, Oct 2/4). Taking her off the
     # list is a deliberate edit on her record, not something to do by accident
     # from a breeding form. Before the status check, which would only say
     # "dnb" to a technician who needs to know why.
     listed = status_engine.breeding_list(cow)
-    if listed:
+    if listed and "do_not_breed" not in went_past:
         raise HTTPException(
             status_code=409,
             detail=f"{cow.label} is on the {listed} list. Take her off it first "
                    "if she is to be bred.",
         )
 
-    if cow.status not in status_engine.INSEMINABLE_STATUSES:
+    if cow.status not in status_engine.INSEMINABLE_STATUSES and \
+            status_engine.AI_WARNING_FOR_STATUS.get(cow.status) not in went_past:
         raise HTTPException(
             status_code=409,
             detail=f"She is {status_words(cow.status)}, so she can't be inseminated",
@@ -66,7 +76,6 @@ async def record_insemination(
                 status_code=422, detail="That bull isn't on this farm's bull list"
             )
 
-    insemination_date = to_local_date(body.date)
     if insemination_date > local_today():
         raise HTTPException(status_code=422, detail="The insemination date can't be in the future")
 
@@ -118,6 +127,8 @@ async def record_insemination(
         notes=body.notes,
         attempt_number=(prior_attempts or 0) + 1,
         technician_id=current_user["id"],
+        # Her history says which warnings were gone past: only ones that held.
+        overridden_warnings=[w for w in warnings if w in went_past],
     )
     db.add(insemination)
     await db.flush()  # get the id before status update
@@ -167,6 +178,12 @@ async def record_insemination(
             "\n" if final_record.notes else ""
         ) + note
 
+    if "pregnant" in warnings:
+        # Bred past the pregnant warning: the pregnancy she was carrying is
+        # over, as when a pregnant cow is seen in heat.
+        cow.due_date = None
+        cow.dry_date = None
+        cow.dry_off_confirmed_date = None
     await status_engine.on_insemination(cow, insemination, db)
     await db.commit()
     await db.refresh(insemination)

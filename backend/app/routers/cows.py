@@ -8,9 +8,10 @@ from app.core.database import get_db
 from app.core.auth import get_current_user, require_roles
 from app.core.timeutils import local_today
 from app.models.models import (
-    Cow, CowStatus, EnrollmentStatus, HealthStatus, CullRecord, Insemination, HeatCheck,
+    Abortion, Cow, CowStatus, EnrollmentStatus, HealthStatus, CullRecord, Insemination, HeatCheck,
     NeedlingEnrollment, PregnancyCheck, CalvingRecord, NeedlingRecord, VaccinationRecord, User,
 )
+from app.schemas.calving import AbortionCreate, AbortionOut
 from app.schemas.cows import (
     CowCreate, CowUpdate, CowOut, CowHealthBody, CullBody, DryOffBody, ExitBody, CowHistory,
 )
@@ -125,6 +126,10 @@ async def cow_history(
         select(VaccinationRecord).where(VaccinationRecord.cow_id == cow_id)
         .order_by(VaccinationRecord.scheduled_date.desc(), VaccinationRecord.created_at.desc())
     )).scalars().all()
+    abortions = (await db.execute(
+        select(Abortion).where(Abortion.cow_id == cow_id)
+        .order_by(Abortion.abortion_date.desc(), Abortion.created_at.desc())
+    )).scalars().all()
     active_protocol = await db.scalar(
         select(NeedlingEnrollment)
         .where(
@@ -144,6 +149,7 @@ async def cow_history(
             (inseminations, ("technician_id",)), (heat_checks, ("technician_id",)),
             (pregnancy_checks, ("performed_by_id", "vet_id")), (calvings, ("technician_id",)),
             (needling_records, ("technician_id",)), (vaccinations, ("technician_id",)),
+            (abortions, ("technician_id",)),
         )
         for row in rows for f in fields
         if (uid := getattr(row, f, None)) is not None
@@ -160,10 +166,49 @@ async def cow_history(
         "heat_checks": heat_checks,
         "pregnancy_checks": pregnancy_checks,
         "calvings": calvings,
+        "abortions": abortions,
         "needling_records": needling_records,
         "vaccinations": vaccinations,
         "active_protocol": active_protocol,
     }
+
+
+@router.post("/{cow_id}/abortion", response_model=AbortionOut, status_code=status.HTTP_201_CREATED)
+async def record_abortion(
+    cow_id: uuid.UUID,
+    body: AbortionCreate,
+    current_user: dict = Depends(require_roles("admin", "technician")),
+    db: AsyncSession = Depends(get_db),
+):
+    """She lost the pregnancy (Josh's change requests, Dec 11).
+
+    Kept in her history with its date. She is Open again: off the pregnant
+    lists, back on the Open Cow Report, and Record AI no longer warns that
+    she is pregnant.
+    """
+    cow = await get_cow_scoped(db, current_user, cow_id, for_update=True)
+    if not status_engine.can_record_abortion(cow):
+        raise HTTPException(
+            status_code=409,
+            detail=f"{cow.label} is {status_words(cow.status)}, not pregnant, so there is "
+                   "no pregnancy to lose",
+        )
+    if body.abortion_date > local_today():
+        raise HTTPException(status_code=422, detail="The abortion date can't be in the future")
+    if cow.last_insemination_date and body.abortion_date < cow.last_insemination_date:
+        raise HTTPException(
+            status_code=422,
+            detail=f"The abortion date can't be before she was bred ({cow.last_insemination_date})",
+        )
+    abortion = Abortion(
+        cow_id=cow.id, abortion_date=body.abortion_date,
+        insemination_id=cow.last_insemination_id, technician_id=current_user["id"],
+    )
+    db.add(abortion)
+    await status_engine.on_abortion(cow, db)
+    await db.commit()
+    await db.refresh(abortion)
+    return abortion
 
 
 @router.post("/", response_model=CowOut, status_code=status.HTTP_201_CREATED)
