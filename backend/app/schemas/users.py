@@ -103,6 +103,10 @@ class UserOut(BaseModel):
     created_at: datetime
 
 
+class AccountDeletionConfirmation(BaseModel):
+    account_id: UUID
+
+
 class PushTokenBody(BaseModel):
     # An Expo push address, e.g. "ExponentPushToken[xxxxxxxx]".
     token: str = Field(min_length=10, max_length=300)

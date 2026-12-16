@@ -67,7 +67,7 @@ async def change_email(user_id: uuid.UUID, email: str) -> None:
 
 
 async def delete_login(user_id: uuid.UUID) -> None:
-    """Undo a login whose profile could not be saved, so the email is free again."""
+    """Hard-delete a login. A retry after a successful delete is harmless."""
     resp = await _send("DELETE", f"/{user_id}")
     if resp.status_code not in (200, 204, 404):
         raise _refusal(resp)

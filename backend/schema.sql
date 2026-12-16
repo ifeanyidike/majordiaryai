@@ -1093,7 +1093,7 @@ ALTER TABLE ONLY public.abortions
 --
 
 ALTER TABLE ONLY public.abortions
-    ADD CONSTRAINT abortions_technician_id_fkey FOREIGN KEY (technician_id) REFERENCES public.users(id);
+    ADD CONSTRAINT abortions_technician_id_fkey FOREIGN KEY (technician_id) REFERENCES public.users(id) ON DELETE SET NULL;
 
 
 --
@@ -1125,7 +1125,7 @@ ALTER TABLE ONLY public.calving_records
 --
 
 ALTER TABLE ONLY public.calving_records
-    ADD CONSTRAINT calving_records_technician_id_fkey FOREIGN KEY (technician_id) REFERENCES public.users(id);
+    ADD CONSTRAINT calving_records_technician_id_fkey FOREIGN KEY (technician_id) REFERENCES public.users(id) ON DELETE SET NULL;
 
 
 --
@@ -1149,7 +1149,7 @@ ALTER TABLE ONLY public.cull_records
 --
 
 ALTER TABLE ONLY public.cull_records
-    ADD CONSTRAINT cull_records_technician_id_fkey FOREIGN KEY (technician_id) REFERENCES public.users(id);
+    ADD CONSTRAINT cull_records_technician_id_fkey FOREIGN KEY (technician_id) REFERENCES public.users(id) ON DELETE SET NULL;
 
 
 --
@@ -1157,7 +1157,7 @@ ALTER TABLE ONLY public.cull_records
 --
 
 ALTER TABLE ONLY public.farm_visit_assignments
-    ADD CONSTRAINT farm_visit_assignments_assigned_technician_id_fkey FOREIGN KEY (assigned_technician_id) REFERENCES public.users(id);
+    ADD CONSTRAINT farm_visit_assignments_assigned_technician_id_fkey FOREIGN KEY (assigned_technician_id) REFERENCES public.users(id) ON DELETE CASCADE;
 
 
 --
@@ -1173,7 +1173,7 @@ ALTER TABLE ONLY public.farm_visit_assignments
 --
 
 ALTER TABLE ONLY public.farms
-    ADD CONSTRAINT farms_assigned_technician_id_fkey FOREIGN KEY (assigned_technician_id) REFERENCES public.users(id);
+    ADD CONSTRAINT farms_assigned_technician_id_fkey FOREIGN KEY (assigned_technician_id) REFERENCES public.users(id) ON DELETE SET NULL;
 
 
 --
@@ -1221,7 +1221,7 @@ ALTER TABLE ONLY public.heat_checks
 --
 
 ALTER TABLE ONLY public.heat_checks
-    ADD CONSTRAINT heat_checks_technician_id_fkey FOREIGN KEY (technician_id) REFERENCES public.users(id);
+    ADD CONSTRAINT heat_checks_technician_id_fkey FOREIGN KEY (technician_id) REFERENCES public.users(id) ON DELETE SET NULL;
 
 
 --
@@ -1245,7 +1245,7 @@ ALTER TABLE ONLY public.inseminations
 --
 
 ALTER TABLE ONLY public.inseminations
-    ADD CONSTRAINT inseminations_technician_id_fkey FOREIGN KEY (technician_id) REFERENCES public.users(id);
+    ADD CONSTRAINT inseminations_technician_id_fkey FOREIGN KEY (technician_id) REFERENCES public.users(id) ON DELETE SET NULL;
 
 
 --
@@ -1269,7 +1269,7 @@ ALTER TABLE ONLY public.messages
 --
 
 ALTER TABLE ONLY public.messages
-    ADD CONSTRAINT messages_recipient_id_fkey FOREIGN KEY (recipient_id) REFERENCES public.users(id);
+    ADD CONSTRAINT messages_recipient_id_fkey FOREIGN KEY (recipient_id) REFERENCES public.users(id) ON DELETE CASCADE;
 
 
 --
@@ -1277,7 +1277,7 @@ ALTER TABLE ONLY public.messages
 --
 
 ALTER TABLE ONLY public.messages
-    ADD CONSTRAINT messages_sender_id_fkey FOREIGN KEY (sender_id) REFERENCES public.users(id);
+    ADD CONSTRAINT messages_sender_id_fkey FOREIGN KEY (sender_id) REFERENCES public.users(id) ON DELETE CASCADE;
 
 
 --
@@ -1309,7 +1309,7 @@ ALTER TABLE ONLY public.needling_records
 --
 
 ALTER TABLE ONLY public.needling_records
-    ADD CONSTRAINT needling_records_technician_id_fkey FOREIGN KEY (technician_id) REFERENCES public.users(id);
+    ADD CONSTRAINT needling_records_technician_id_fkey FOREIGN KEY (technician_id) REFERENCES public.users(id) ON DELETE SET NULL;
 
 
 --
@@ -1333,7 +1333,7 @@ ALTER TABLE ONLY public.notification_reads
 --
 
 ALTER TABLE ONLY public.notifications
-    ADD CONSTRAINT notifications_answered_by_id_fkey FOREIGN KEY (answered_by_id) REFERENCES public.users(id);
+    ADD CONSTRAINT notifications_answered_by_id_fkey FOREIGN KEY (answered_by_id) REFERENCES public.users(id) ON DELETE SET NULL;
 
 
 --
@@ -1381,7 +1381,7 @@ ALTER TABLE ONLY public.pregnancy_checks
 --
 
 ALTER TABLE ONLY public.pregnancy_checks
-    ADD CONSTRAINT pregnancy_checks_performed_by_id_fkey FOREIGN KEY (performed_by_id) REFERENCES public.users(id);
+    ADD CONSTRAINT pregnancy_checks_performed_by_id_fkey FOREIGN KEY (performed_by_id) REFERENCES public.users(id) ON DELETE SET NULL;
 
 
 --
@@ -1389,7 +1389,7 @@ ALTER TABLE ONLY public.pregnancy_checks
 --
 
 ALTER TABLE ONLY public.pregnancy_checks
-    ADD CONSTRAINT pregnancy_checks_vet_id_fkey FOREIGN KEY (vet_id) REFERENCES public.users(id);
+    ADD CONSTRAINT pregnancy_checks_vet_id_fkey FOREIGN KEY (vet_id) REFERENCES public.users(id) ON DELETE SET NULL;
 
 
 --
@@ -1429,7 +1429,7 @@ ALTER TABLE ONLY public.vaccination_records
 --
 
 ALTER TABLE ONLY public.vaccination_records
-    ADD CONSTRAINT vaccination_records_technician_id_fkey FOREIGN KEY (technician_id) REFERENCES public.users(id);
+    ADD CONSTRAINT vaccination_records_technician_id_fkey FOREIGN KEY (technician_id) REFERENCES public.users(id) ON DELETE SET NULL;
 
 
 --
@@ -1474,6 +1474,29 @@ CREATE POLICY abortions_read ON public.abortions FOR SELECT USING ((public.get_m
 --
 
 CREATE POLICY abortions_write ON public.abortions USING ((public.get_my_role() = ANY (ARRAY['admin'::public.user_role, 'technician'::public.user_role])));
+
+
+CREATE FUNCTION public.keep_one_active_admin() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = ''
+AS $$
+BEGIN
+    IF OLD.role = 'admin' AND OLD.is_active THEN
+        PERFORM pg_catalog.pg_advisory_xact_lock(6847119591::bigint);
+        IF NOT EXISTS (
+            SELECT 1 FROM public.users
+            WHERE role = 'admin' AND is_active AND id <> OLD.id
+        ) THEN
+            RAISE EXCEPTION 'The last active administrator cannot be deleted'
+                USING ERRCODE = '23514';
+        END IF;
+    END IF;
+    RETURN OLD;
+END;
+$$;
+
+CREATE TRIGGER keep_one_active_admin
+BEFORE DELETE ON public.users
+FOR EACH ROW EXECUTE FUNCTION public.keep_one_active_admin();
 
 
 --

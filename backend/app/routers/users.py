@@ -10,6 +10,7 @@ from app.core.database import get_db
 from app.core.auth import get_current_user, get_token_claims, require_roles
 from app.models.models import Farm, PushToken, User, UserRole
 from app.schemas.users import (
+    AccountDeletionConfirmation,
     PushTokenBody, TechnicianCreate, UserAdminUpdate, UserCreate, UserUpdate, UserOut,
 )
 from app.services import auth_admin
@@ -270,6 +271,35 @@ async def update_profile(
     await db.commit()
     await db.refresh(user)
     return user
+
+
+@router.delete("/me", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_account(
+    body: AccountDeletionConfirmation,
+    claims: dict = Depends(get_token_claims),
+    db: AsyncSession = Depends(get_db),
+):
+    """Delete the signed-in login and its personal data, even before activation."""
+    if body.account_id != claims["id"]:
+        raise HTTPException(status_code=409, detail="The signed-in account changed. Confirm the request again.")
+    user = await db.get(User, claims["id"])
+    if user is not None and user.role == UserRole.admin and user.is_active:
+        other_admin = await db.scalar(select(User.id).where(
+            User.role == UserRole.admin, User.is_active.is_(True), User.id != user.id,
+        ).limit(1))
+        if other_admin is None:
+            raise HTTPException(
+                status_code=409,
+                detail="Make another person an active administrator before deleting your account.",
+            )
+    # The database enforces the same last-admin rule during the delete and
+    # removes personal data in the very same transaction as the Auth login.
+    try:
+        await auth_admin.delete_login(claims["id"])
+    except auth_admin.LoginError:
+        raise HTTPException(
+            status_code=502, detail="Your account could not be deleted. Please try again.",
+        )
 
 
 @router.post("/me/push-token", status_code=status.HTTP_204_NO_CONTENT)

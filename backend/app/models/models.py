@@ -127,7 +127,7 @@ class Farm(Base):
     email: Mapped[Optional[str]] = mapped_column(String)
     # Owner-reported herd size — NOT the same as the computed cow_count exposed in FarmOut.
     herd_size: Mapped[int] = mapped_column(Integer, default=0)
-    assigned_technician_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"))
+    assigned_technician_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"))
     # Which weekdays this farm is visited (Mon=0 … Sun=6), per the client:
     # a "5-day farm" is Mon–Fri, a "6-day farm" is Mon–Sat. Sunday is the day
     # off in both. Stored as the actual day set rather than a count, so a farm
@@ -177,7 +177,7 @@ class Vet(Base):
     __tablename__ = "vets"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    user_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"))
+    user_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"))
     name: Mapped[str] = mapped_column(String, nullable=False)
     clinic: Mapped[Optional[str]] = mapped_column(String)
     phone: Mapped[Optional[str]] = mapped_column(String)
@@ -190,7 +190,7 @@ class Vet(Base):
 class VetFarmAssignment(Base):
     __tablename__ = "vet_farm_assignments"
 
-    vet_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("vets.id"), primary_key=True)
+    vet_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("vets.id", ondelete="CASCADE"), primary_key=True)
     farm_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("farms.id"), primary_key=True)
 
     vet: Mapped["Vet"] = relationship("Vet", back_populates="farm_assignments")
@@ -216,7 +216,7 @@ class FarmVisitAssignment(Base):
     visit_date: Mapped[date_type] = mapped_column(Date, nullable=False)
     # Who is covering. NULL means the visit is explicitly skipped that day.
     assigned_technician_id: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id")
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE")
     )
     reason: Mapped[Optional[str]] = mapped_column(String)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
@@ -367,7 +367,7 @@ class Insemination(Base):
     # free-text reference the technician records alongside the dose.
     insemination_code: Mapped[Optional[str]] = mapped_column(String)
     semen_type: Mapped[Optional[SemenType]] = mapped_column(Enum(SemenType, name="semen_type"))
-    technician_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"))
+    technician_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"))
     attempt_number: Mapped[int] = mapped_column(Integer, default=1)
     notes: Mapped[Optional[str]] = mapped_column(String)
     # The Record AI warnings the technician went past with Continue, for her
@@ -420,7 +420,7 @@ class NeedlingRecord(Base):
     )
     completed: Mapped[bool] = mapped_column(Boolean, default=False)
     bleeding_event: Mapped[bool] = mapped_column(Boolean, default=False)
-    technician_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"))
+    technician_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"))
     notes: Mapped[Optional[str]] = mapped_column(String)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
 
@@ -446,7 +446,7 @@ class HeatCheck(Base):
     breed_anyway: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("false"), default=False,
     )
-    technician_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"))
+    technician_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"))
     notes: Mapped[Optional[str]] = mapped_column(String)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
 
@@ -462,9 +462,9 @@ class PregnancyCheck(Base):
     insemination_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("inseminations.id"), nullable=False)
     check_date: Mapped[date_type] = mapped_column(Date, nullable=False)
     # Only set when the acting user is a vet
-    vet_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"))
+    vet_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"))
     # Always the acting (authenticated) user
-    performed_by_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"))
+    performed_by_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"))
     result: Mapped[Optional[PregnancyResult]] = mapped_column(Enum(PregnancyResult, name="pregnancy_result"))
     has_infection: Mapped[bool] = mapped_column(Boolean, default=False)
     # Which infection, when the vet says (the Infections tab on her history).
@@ -493,7 +493,7 @@ class CalvingRecord(Base):
     # For male calves (no herd Cow record) — sale/outcome details
     calf_sale_info: Mapped[Optional[str]] = mapped_column(String)
     calf_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("cows.id"))
-    technician_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"))
+    technician_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"))
     notes: Mapped[Optional[str]] = mapped_column(String)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
 
@@ -513,7 +513,7 @@ class VaccinationRecord(Base):
     administered_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     vaccine_name: Mapped[Optional[str]] = mapped_column(String)
     lot_number: Mapped[Optional[str]] = mapped_column(String)
-    technician_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"))
+    technician_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"))
     completed: Mapped[bool] = mapped_column(Boolean, default=False)
     notes: Mapped[Optional[str]] = mapped_column(String)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
@@ -529,7 +529,7 @@ class CullRecord(Base):
     cow_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("cows.id"), nullable=False)
     cull_date: Mapped[date_type] = mapped_column(Date, nullable=False)
     reason: Mapped[Optional[str]] = mapped_column(String)
-    technician_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"))
+    technician_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"))
     notes: Mapped[Optional[str]] = mapped_column(String)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
 
@@ -547,7 +547,7 @@ class Abortion(Base):
     abortion_date: Mapped[date_type] = mapped_column(Date, nullable=False)
     insemination_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         UUID(as_uuid=True), ForeignKey("inseminations.id", ondelete="SET NULL"))
-    technician_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"))
+    technician_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
 
 
@@ -580,7 +580,7 @@ class Notification(Base):
     answer: Mapped[Optional[str]] = mapped_column(String)
     answered_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     answered_by_id: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id"),
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"),
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
 
@@ -625,10 +625,10 @@ class Message(Base):
         Enum(MessageChannel, name="message_channel"), nullable=False,
     )
     sender_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id"), nullable=False,
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False,
     )
     recipient_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id"), nullable=False,
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False,
     )
     # Which farm this is about. An alarm always has one (the owner's); an
     # office alert may be about nothing in particular.
